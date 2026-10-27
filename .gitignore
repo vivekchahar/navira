@@ -39,3 +39,5 @@ test-supabase.js
 
 # Local test script; review before publishing
 test-supabase.js
+
+supabase/.temp/
