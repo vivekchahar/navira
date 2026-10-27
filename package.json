@@ -1,0 +1,26 @@
+{
+  "name": "agri-procurement",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "oxlint",
+    "test": "node --test tests/productRequests.test.js tests/productRequestsMigration.test.js tests/checkoutAttempt.test.js tests/kgQuantity.test.js tests/adminOrders.test.js tests/buyerOrders.test.js tests/orderCreationAudit.test.js tests/repeatOrder.test.js tests/sessionRestoreDiagnostic.test.js tests/notificationsMigration.test.js tests/adminOrderStatusMigration.test.js tests/notificationServices.test.js tests/adminOrderStatusUi.test.js tests/cartRemoveControl.test.js tests/phoneAuth.test.js",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.117.3",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^18.0.7",
+    "oxlint": "^1.81.0",
+    "vite": "^8.3.0"
+  }
+}

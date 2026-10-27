@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title>Navira</title>
+  <rect width="64" height="64" rx="14" fill="#17382e"/>
+  <path d="M19 45c1-14 8-24 23-29-1 13-7 24-23 29Z" fill="#b86b45"/>
+  <path d="M20 46c8-7 14-14 20-25" fill="none" stroke="#f4f0e7" stroke-linecap="round" stroke-width="3"/>
+</svg>
