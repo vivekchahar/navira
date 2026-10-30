@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test tests/productRequests.test.js tests/productRequestsMigration.test.js tests/checkoutAttempt.test.js tests/kgQuantity.test.js tests/adminOrders.test.js tests/buyerOrders.test.js tests/orderCreationAudit.test.js tests/repeatOrder.test.js tests/sessionRestoreDiagnostic.test.js tests/notificationsMigration.test.js tests/adminOrderStatusMigration.test.js tests/notificationServices.test.js tests/adminOrderStatusUi.test.js tests/cartRemoveControl.test.js tests/phoneAuth.test.js",
+    "test": "node --test tests/productRequests.test.js tests/productRequestsMigration.test.js tests/checkoutAttempt.test.js tests/kgQuantity.test.js tests/purchaseUnits.test.js tests/productPurchaseUnitsMigration.test.js tests/footerInformationPages.test.js tests/adminProductSave.test.js tests/adminOrders.test.js tests/buyerOrders.test.js tests/orderCreationAudit.test.js tests/repeatOrder.test.js tests/sessionRestoreDiagnostic.test.js tests/notificationsMigration.test.js tests/adminOrderStatusMigration.test.js tests/notificationServices.test.js tests/adminOrderStatusUi.test.js tests/cartRemoveControl.test.js tests/phoneAuth.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

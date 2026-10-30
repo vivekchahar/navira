@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from './lib/supabaseClient'
-import { archiveProductListing, createAdminProduct, findAdminProductByImagePath, getAdminProducts, getProducts, restoreProductListing, updateProductListing, uploadProductImage } from './services/products'
+import { archiveProductListing, createAdminProduct, findAdminProductByImagePath, getAdminProducts, getProducts, restoreProductListing, saveAdminProductUnits, updateAdminProductAvailability, uploadProductImage } from './services/products'
+import { saveProductUnitsAndAvailability } from './services/adminProductSave.js'
 import { createOrder, getBuyerOrder, getBuyerOrders, getMostRecentBuyerOrderWithItems } from './services/orders'
 import { preparePreviousOrderCart } from './services/repeatOrder'
 import { clearCheckoutAttempt, createCheckoutSignature, finalizeCheckoutSuccess, prepareCheckoutAttempt, runWithCheckoutSubmissionLock } from './services/checkoutAttempt'
-import { isValidKgQuantity } from './services/kgQuantity'
+import { getActivePurchaseUnits, getPurchaseUnit, isKilogramUnit, isValidPurchaseUnitQuantity } from './services/purchaseUnits.js'
 import { normalizeIndianPhone } from './services/phoneAuth'
 import { logSessionRestoreFailure } from './services/sessionRestoreDiagnostic'
 import { getAdminOrderDetails, getAdminOrderItems, getAdminOrders, updateAdminOrderStatus } from './services/adminOrders'
@@ -12,6 +13,14 @@ import { getMyNotifications, getMyUnreadNotificationCount, markAllMyNotification
 import { getAdminOrderStatusLabel, ORDER_STATUSES } from './services/orderStatus.js'
 import AdminOrderDetails from './components/AdminOrderDetails.js'
 import AdminOrderStatusControl from './components/AdminOrderStatusControl.jsx'
+import {
+  DeliveryPage,
+  HelpContactPage,
+  PrivacyPage,
+  RefundPage,
+  SupplierRegistrationPage,
+  TermsPage,
+} from './components/InformationPages.jsx'
 import {
   allowedProductRequestStatuses,
   createAdminProductRequestUpdate,
@@ -87,6 +96,7 @@ function App() {
   const [productsError, setProductsError] = useState(null)
   const productRequestId = useRef(0)
   const [cart, setCart] = useState({})
+  const [selectedPurchaseUnits, setSelectedPurchaseUnits] = useState({})
   const [repeatOrderStatus, setRepeatOrderStatus] = useState({ phase: 'idle', orderId: null, skipped: [] })
   const repeatOrderLock = useRef(false)
   const [category, setCategory] = useState('सब देखें')
@@ -122,6 +132,7 @@ function App() {
       admin: t.adminProcurement,
       pricing: t.commercialApproach,
       contact: t.helpContact,
+      'supplier-registration': t.supplierRegistration,
       terms: t.termsTitle,
       privacy: t.privacyTitle,
       'refund-policy': t.refundTitle,
@@ -351,17 +362,38 @@ function App() {
     () => Object.keys(cart).filter((productId) => !products.some((product) => product.id === productId)),
     [cart, products],
   )
-  const itemCount = Object.values(cart).filter((quantity) => quantity > 0).length
+  const itemCount = Object.values(cart).filter((item) => item?.quantity > 0).length
   const subtotal = cartItems
-    .filter((product) => product.is_available && isKilogramUnit(product.unit))
-    .reduce((sum, product) => sum + product.price * cart[product.id], 0)
+    .filter((product) => product.is_available)
+    .reduce((sum, product) => {
+      const selectedUnit = getPurchaseUnit(product, cart[product.id]?.purchase_unit_id)
+      return selectedUnit ? sum + Number(selectedUnit.price) * cart[product.id].quantity : sum
+    }, 0)
   const deliveryCharge = null
   const handlingCharge = null
   const total = null
 
-  const updateQuantity = (product, quantity) => {
+  const getSelectedPurchaseUnitId = (product) => selectedPurchaseUnits[product.id]
+    || cart[product.id]?.purchase_unit_id
+    || getActivePurchaseUnits(product)[0]?.id
+    || ''
+
+  const choosePurchaseUnit = (product, purchaseUnitId) => {
+    setSelectedPurchaseUnits((current) => ({ ...current, [product.id]: purchaseUnitId }))
+    setCart((current) => {
+      if (!current[product.id]) return current
+      return { ...current, [product.id]: { ...current[product.id], purchase_unit_id: purchaseUnitId } }
+    })
+    setOrderSubmitted(null)
+  }
+
+  const updateQuantity = (product, quantity, purchaseUnitId = getSelectedPurchaseUnitId(product)) => {
     const nextQuantity = Number(quantity)
-    if (!Number.isFinite(nextQuantity) || nextQuantity < 0 || (nextQuantity !== 0 && !isValidKgQuantity(nextQuantity))) return
+    const purchaseUnit = getPurchaseUnit(product, purchaseUnitId)
+    if (!Number.isFinite(nextQuantity) || nextQuantity < 0 || (nextQuantity !== 0 && (!purchaseUnit || !isValidPurchaseUnitQuantity(nextQuantity, purchaseUnit.unit_name)))) return
+    if (nextQuantity > 0) {
+      setSelectedPurchaseUnits((selected) => ({ ...selected, [product.id]: purchaseUnitId }))
+    }
 
     setCart((current) => {
       if (nextQuantity === 0) {
@@ -369,7 +401,7 @@ function App() {
         delete next[product.id]
         return next
       }
-      return { ...current, [product.id]: nextQuantity }
+      return { ...current, [product.id]: { purchase_unit_id: purchaseUnitId, quantity: nextQuantity } }
     })
     setOrderSubmitted(null)
   }
@@ -417,6 +449,10 @@ function App() {
       setRepeatOrderStatus({ phase: 'complete', orderId: selectedOrderId, addedCount, skipped })
 
       if (addedCount > 0) {
+        setSelectedPurchaseUnits((current) => ({
+          ...current,
+          ...Object.fromEntries(Object.entries(previousCart).map(([productId, item]) => [productId, item.purchase_unit_id])),
+        }))
         setCart((currentCart) => ({ ...currentCart, ...previousCart }))
         navigate('cart')
       }
@@ -513,10 +549,10 @@ function App() {
     <div className={`site-frame${portalRoute === 'admin' ? ' admin-site-frame' : ''}${showBuyerNavigation ? ' has-bottom-navigation' : ''}`}>
       {portalRoute !== 'admin' && <Header language={language} changeLanguage={changeLanguage} route={portalRoute} t={t} session={session} verifiedAdminUserId={verifiedAdminUserId} signOut={signOut} search={search} setSearch={setSearch} navigate={navigate} />}
       <main>
-        {portalRoute === 'home' && <Home t={t} language={language} products={products} productsLoading={productsLoading} productsError={productsError} retryProducts={loadProducts} navigate={navigate} repeatPreviousOrder={repeatPreviousOrder} repeatOrderStatus={repeatOrderStatus} session={session} category={category} setCategory={setCategory} search={search} cart={cart} updateQuantity={updateQuantity} />}
-        {portalRoute === 'shop' && <Shop t={t} language={language} products={products} productsLoading={productsLoading} productsError={productsError} retryProducts={loadProducts} category={category} setCategory={setCategory} search={search} setSearch={setSearch} cart={cart} updateQuantity={updateQuantity} />}
-        {portalRoute === 'cart' && <Cart t={t} language={language} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} navigate={navigate} repeatOrderStatus={repeatOrderStatus} />}
-        {portalRoute === 'checkout' && <Checkout t={t} language={language} session={session} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} orderSubmitted={orderSubmitted} setOrderSubmitted={setOrderSubmitted} setCart={setCart} updateQuantity={updateQuantity} refreshProducts={refreshProducts} navigate={navigate} />}
+        {portalRoute === 'home' && <Home t={t} language={language} products={products} productsLoading={productsLoading} productsError={productsError} retryProducts={loadProducts} navigate={navigate} repeatPreviousOrder={repeatPreviousOrder} repeatOrderStatus={repeatOrderStatus} session={session} category={category} setCategory={setCategory} search={search} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} choosePurchaseUnit={choosePurchaseUnit} />}
+      {portalRoute === 'shop' && <Shop t={t} language={language} products={products} productsLoading={productsLoading} productsError={productsError} retryProducts={loadProducts} category={category} setCategory={setCategory} search={search} setSearch={setSearch} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} choosePurchaseUnit={choosePurchaseUnit} />}
+      {portalRoute === 'cart' && <Cart t={t} language={language} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} navigate={navigate} repeatOrderStatus={repeatOrderStatus} />}
+      {portalRoute === 'checkout' && <Checkout t={t} language={language} session={session} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} orderSubmitted={orderSubmitted} setOrderSubmitted={setOrderSubmitted} setCart={setCart} refreshProducts={refreshProducts} navigate={navigate} />}
         {portalRoute === 'addresses' && <AddressBook t={t} session={session} navigate={navigate} />}
         {portalRoute === 'request-product' && <ProductRequestForm t={t} session={session} navigate={navigate} />}
         {portalRoute === 'my-product-requests' && <MyProductRequests t={t} language={language} session={session} navigate={navigate} />}
@@ -527,15 +563,16 @@ function App() {
         {portalRoute === 'supplier' && <SupplierView t={t} language={language} />}
         {portalRoute === 'admin' && <AdminView t={t} language={language} session={session} verifiedAdminUserId={verifiedAdminUserId} adminMembershipStatus={adminMembershipStatus} adminMembershipError={adminMembershipError} navigate={navigate} onSignOut={signOut} />}
         {portalRoute === 'pricing' && <PricingView t={t} />}
-        {portalRoute === 'contact' && <PolicyPage title={t.helpContact} t={t}><p>{t.helpContactText}</p><button className="primary-button" type="button">{t.support}</button></PolicyPage>}
+        {portalRoute === 'contact' && <HelpContactPage language={language} />}
+        {portalRoute === 'supplier-registration' && <SupplierRegistrationPage language={language} />}
         {portalRoute === 'login' && <AuthPage key={`${portalRoute}-${Boolean(session)}`} initialMode="login" t={t} session={session} notice={authNotice} navigate={navigate} signOut={signOut} onAuthenticated={() => navigate('shop')} />}
         {portalRoute === 'register' && <AuthPage key={`${portalRoute}-${Boolean(session)}`} initialMode="register" t={t} session={session} notice={authNotice} navigate={navigate} signOut={signOut} />}
-        {portalRoute === 'terms' && <PolicyPage title={t.termsTitle} t={t}><p>{t.termsText}</p></PolicyPage>}
-        {portalRoute === 'privacy' && <PolicyPage title={t.privacyTitle} t={t}><p>{t.privacyText}</p></PolicyPage>}
-        {portalRoute === 'refund-policy' && <PolicyPage title={t.refundTitle} t={t}><p>{t.refundText}</p></PolicyPage>}
-        {portalRoute === 'delivery-policy' && <PolicyPage title={t.deliveryTitle} t={t}><p>{t.deliveryText}</p></PolicyPage>}
+        {portalRoute === 'terms' && <TermsPage language={language} />}
+        {portalRoute === 'privacy' && <PrivacyPage language={language} />}
+        {portalRoute === 'refund-policy' && <RefundPage language={language} />}
+        {portalRoute === 'delivery-policy' && <DeliveryPage language={language} />}
       </main>
-      {portalRoute !== 'admin' && <Footer t={t} />}
+      {portalRoute !== 'admin' && <Footer t={t} navigate={navigate} />}
       {showBuyerNavigation && <BuyerBottomNavigation route={portalRoute} t={t} itemCount={itemCount} />}
     </div>
   )
@@ -967,7 +1004,7 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
   )
 }
 
-function Home({ t, language, products, productsLoading, productsError, retryProducts, navigate, repeatPreviousOrder, repeatOrderStatus, session, category, setCategory, search, cart, updateQuantity }) {
+function Home({ t, language, products, productsLoading, productsError, retryProducts, navigate, repeatPreviousOrder, repeatOrderStatus, session, category, setCategory, search, cart, updateQuantity, getSelectedPurchaseUnitId, choosePurchaseUnit }) {
   const categories = [
     { value: 'सब देखें', key: 'categoryAll', icon: true },
     { value: 'सब्ज़ियाँ', key: 'categoryVegetables', image: '/images/vegetable.jpeg' },
@@ -1037,7 +1074,7 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
           : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div>
             : !visibleProducts.length ? <p className="catalogue-state">{products.length ? t.noMatchingProducts : t.noProducts}</p>
               : <div className="home-product-list">{visibleProducts.slice(0, 8).map((product) => (
-                <HomeProductCard key={product.id} product={product} language={language} t={t} quantity={cart[product.id] || 0} updateQuantity={updateQuantity} />
+                <HomeProductCard key={product.id} product={product} language={language} t={t} cartItem={cart[product.id]} selectedUnitId={getSelectedPurchaseUnitId(product)} choosePurchaseUnit={choosePurchaseUnit} updateQuantity={updateQuantity} />
               ))}</div>}
         {session && <button className="home-repeat-action" type="button" onClick={repeatPreviousOrder} disabled={repeatOrderStatus.phase === 'loading'}>{repeatOrderStatus.phase === 'loading' ? t.repeatOrderLoading : repeatOrderStatus.phase === 'error' ? t.retry : t.repeat}</button>}
         <RepeatOrderFeedback t={t} result={repeatOrderStatus} />
@@ -1046,10 +1083,12 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
   </>
 }
 
-function HomeProductCard({ product, language, t, quantity, updateQuantity }) {
-  const available = product.is_available && isKilogramUnit(product.unit)
+function HomeProductCard({ product, language, t, cartItem, selectedUnitId, choosePurchaseUnit, updateQuantity }) {
+  const purchaseUnits = getActivePurchaseUnits(product)
+  const selectedUnit = getPurchaseUnit(product, selectedUnitId)
+  const available = product.is_available && purchaseUnits.length > 0 && selectedUnit
   const name = getProductName(product, language)
-  const unavailableNotice = !product.is_available ? t.currentlyUnavailable : !isKilogramUnit(product.unit) ? t.productMustBeKg : ''
+  const unavailableNotice = !product.is_available || !purchaseUnits.length ? t.currentlyUnavailable : ''
   return <article className={`home-product-card${available ? '' : ' unavailable-product'}`}>
     <ProductImage product={product} imageClassName="home-product-image" placeholderClassName="home-product-image" language={language} />
     <div className="home-product-details">
@@ -1059,8 +1098,10 @@ function HomeProductCard({ product, language, t, quantity, updateQuantity }) {
         {available && <svg className="availability-truck" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h11v11H3zM14 10h4l3 3v4h-7z" /><circle cx="7.5" cy="18" r="1.5" /><circle cx="17.5" cy="18" r="1.5" /></svg>}
         {available ? t.available : t.unavailable}
       </span>
-      <strong className="home-product-price">{formatPrice(product.price, language)} / {getProductUnit(product.unit, language, t)}</strong>
-      {available ? <QuantityControl product={product} quantity={quantity} updateQuantity={updateQuantity} t={t} language={language} />
+      {available ? <>
+        <PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} choosePurchaseUnit={choosePurchaseUnit} />
+        <QuantityControl key={selectedUnit.id} product={product} purchaseUnit={selectedUnit} quantity={cartItem?.purchase_unit_id === selectedUnit.id ? cartItem.quantity : 0} updateQuantity={updateQuantity} t={t} language={language} />
+      </>
         : <p className="product-unavailable-message">{unavailableNotice}</p>}
     </div>
   </article>
@@ -1086,7 +1127,7 @@ function BuyerBottomNavigation({ route, t, itemCount }) {
   </nav>
 }
 
-function Shop({ t, language, products, productsLoading, productsError, retryProducts, category, setCategory, search, setSearch, cart, updateQuantity }) {
+function Shop({ t, language, products, productsLoading, productsError, retryProducts, category, setCategory, search, setSearch, cart, updateQuantity, getSelectedPurchaseUnitId, choosePurchaseUnit }) {
   const categories = [
     ['सब देखें', 'View all'],
     ['सब्ज़ियाँ', 'Vegetables'],
@@ -1098,26 +1139,38 @@ function Shop({ t, language, products, productsLoading, productsError, retryProd
     ['मौसमी', 'Seasonal'],
   ]
   const filteredProducts = products.filter((product) => matchesCategory(product.category, category, product) && `${product.name_hi || ''} ${product.name_en || ''}`.toLowerCase().includes(search.toLowerCase()))
-  return <section className="page-section shop-page"><div className="content-width"><div className="page-heading"><div><p className="section-kicker">{t.shop}</p><h1>{language === 'hi' ? 'आज की कीमत और मात्रा' : 'Today’s prices and quantities'}</h1></div><a className="primary-button" href="#cart">{t.cart} ({Object.keys(cart).length})</a></div><p className="notice-line">{t.priceNote}</p><label className="search-label" htmlFor="product-search">{language === 'hi' ? 'सामान खोजें' : 'Search produce'}<input id="product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={language === 'hi' ? 'जैसे आलू या केला' : 'For example, potato or banana'} /></label><div className="category-tabs shop-tabs">{categories.map(([value, english]) => <button type="button" key={value} className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{language === 'en' ? english : value}</button>)}</div>{productsLoading ? <p className="catalogue-state">{t.loadingProducts}</p> : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div> : !filteredProducts.length ? <p className="catalogue-state">{products.length ? (language === 'hi' ? 'इस खोज या श्रेणी में कोई उत्पाद नहीं मिला।' : 'No products match this search or category.') : t.noProducts}</p> : <div className="shop-list">{filteredProducts.map((product) => <ProductRow key={product.id} product={product} quantity={cart[product.id] || 0} updateQuantity={updateQuantity} t={t} language={language} />)}</div>}</div></section>
+  return <section className="page-section shop-page"><div className="content-width"><div className="page-heading"><div><p className="section-kicker">{t.shop}</p><h1>{language === 'hi' ? 'आज की कीमत और मात्रा' : 'Today’s prices and quantities'}</h1></div><a className="primary-button" href="#cart">{t.cart} ({Object.keys(cart).length})</a></div><p className="notice-line">{t.priceNote}</p><label className="search-label" htmlFor="product-search">{language === 'hi' ? 'सामान खोजें' : 'Search produce'}<input id="product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={language === 'hi' ? 'जैसे आलू या केला' : 'For example, potato or banana'} /></label><div className="category-tabs shop-tabs">{categories.map(([value, english]) => <button type="button" key={value} className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{language === 'en' ? english : value}</button>)}</div>{productsLoading ? <p className="catalogue-state">{t.loadingProducts}</p> : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div> : !filteredProducts.length ? <p className="catalogue-state">{products.length ? (language === 'hi' ? 'इस खोज या श्रेणी में कोई उत्पाद नहीं मिला।' : 'No products match this search or category.') : t.noProducts}</p> : <div className="shop-list">{filteredProducts.map((product) => <ProductRow key={product.id} product={product} cartItem={cart[product.id]} selectedUnitId={getSelectedPurchaseUnitId(product)} choosePurchaseUnit={choosePurchaseUnit} updateQuantity={updateQuantity} t={t} language={language} />)}</div>}</div></section>
 }
 
-function ProductRow({ product, quantity, updateQuantity, t, language }) {
+function ProductRow({ product, cartItem, selectedUnitId, choosePurchaseUnit, updateQuantity, t, language }) {
   const name = getProductName(product, language)
-  const canOrder = product.is_available && isKilogramUnit(product.unit)
-  const buyerNotice = !product.is_available ? t.currentlyUnavailable : !isKilogramUnit(product.unit) ? t.productMustBeKg : ''
-  return <article className={`product-row${canOrder ? '' : ' unavailable-product'}`}><ProductImage product={product} imageClassName="" placeholderClassName="product-image-placeholder" language={language} /><div className="product-info"><div className="product-title"><div><h2>{name}</h2></div><span className={`availability${product.is_available ? '' : ' unavailable'}`}>{product.is_available ? t.available : t.unavailable}</span></div><p>{t.current}: <strong>{formatPrice(product.price, language)} / {getProductUnit(product.unit, language, t)}</strong></p><div className="product-actions">{canOrder ? <><QuantityControl product={product} quantity={quantity} updateQuantity={updateQuantity} t={t} language={language} /><strong className="line-total">{formatPrice(quantity * product.price, language)}</strong></> : <div className="product-unavailable-message"><p>{buyerNotice}</p>{quantity > 0 && <button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button>}</div>}</div></div></article>
+  const purchaseUnits = getActivePurchaseUnits(product)
+  const selectedUnit = getPurchaseUnit(product, selectedUnitId)
+  const canOrder = product.is_available && purchaseUnits.length > 0 && selectedUnit
+  const buyerNotice = !product.is_available || !purchaseUnits.length ? t.currentlyUnavailable : ''
+  const quantity = cartItem?.purchase_unit_id === selectedUnit?.id ? cartItem.quantity : 0
+  return <article className={`product-row${canOrder ? '' : ' unavailable-product'}`}><ProductImage product={product} imageClassName="" placeholderClassName="product-image-placeholder" language={language} /><div className="product-info"><div className="product-title"><div><h2>{name}</h2></div><span className={`availability${product.is_available ? '' : ' unavailable'}`}>{product.is_available ? t.available : t.unavailable}</span></div>{canOrder ? <><PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} choosePurchaseUnit={choosePurchaseUnit} /><div className="product-actions"><QuantityControl key={selectedUnit.id} product={product} purchaseUnit={selectedUnit} quantity={quantity} updateQuantity={updateQuantity} t={t} language={language} /><strong className="line-total">{formatPrice(quantity * Number(selectedUnit.price), language)}</strong></div></> : <p className="product-unavailable-message">{buyerNotice}</p>}</div></article>
 }
 
-function QuantityControl({ product, quantity, updateQuantity, t, language, prominentRemove = false }) {
+function PurchaseUnitOptions({ product, language, t, selectedUnitId, choosePurchaseUnit }) {
+  const purchaseUnits = getActivePurchaseUnits(product)
+  return <div className="purchase-unit-options" aria-label={language === 'hi' ? 'खरीद की इकाई और कीमत' : 'Purchase units and prices'}>
+    {purchaseUnits.map((unit) => <button type="button" key={unit.id} className={selectedUnitId === unit.id ? 'selected' : ''} aria-pressed={selectedUnitId === unit.id} onClick={() => choosePurchaseUnit(product, unit.id)}>
+      <span>{getProductUnit(unit.unit_name, language, t)}</span><strong>{formatPrice(unit.price, language)}</strong>
+    </button>)}
+  </div>
+}
+
+function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, t, language, prominentRemove = false }) {
   const productName = getProductName(product, language)
-  const unitLabel = getProductUnit(product.unit, language, t)
-  const supportsFractions = isKilogramUnit(product.unit)
+  const unitLabel = getProductUnit(purchaseUnit.unit_name, language, t)
+  const supportsFractions = isKilogramUnit(purchaseUnit.unit_name)
   const [draft, setDraft] = useState(quantity ? String(quantity) : '')
   const [hasEdited, setHasEdited] = useState(false)
   const [error, setError] = useState('')
 
   const applyQuantity = (nextQuantity) => {
-    updateQuantity(product, nextQuantity)
+    updateQuantity(product, nextQuantity, purchaseUnit.id)
     setDraft(nextQuantity > 0 ? String(nextQuantity) : '')
     setHasEdited(false)
     setError('')
@@ -1125,9 +1178,9 @@ function QuantityControl({ product, quantity, updateQuantity, t, language, promi
 
   const adjustQuantity = (delta) => {
     const currentDraft = Number(draft)
-    const baseQuantity = hasEdited && isValidKgQuantity(draft) ? currentDraft : quantity
+    const baseQuantity = hasEdited && isValidPurchaseUnitQuantity(draft, purchaseUnit.unit_name) ? currentDraft : quantity
     const nextQuantity = Math.max(0, baseQuantity + delta)
-    if (nextQuantity === 0 || isValidKgQuantity(nextQuantity)) {
+    if (nextQuantity === 0 || isValidPurchaseUnitQuantity(nextQuantity, purchaseUnit.unit_name)) {
       applyQuantity(nextQuantity)
     } else {
       setError(t.quantityInvalid)
@@ -1137,7 +1190,7 @@ function QuantityControl({ product, quantity, updateQuantity, t, language, promi
   const commitQuantity = () => {
     if (!hasEdited) return
     const nextQuantity = Number(draft)
-    if (!isValidKgQuantity(draft) || (!supportsFractions && !Number.isInteger(nextQuantity))) {
+    if (!isValidPurchaseUnitQuantity(draft, purchaseUnit.unit_name)) {
       setDraft(quantity > 0 ? String(quantity) : '')
       setHasEdited(false)
       setError(!supportsFractions && Number.isFinite(nextQuantity) && !Number.isInteger(nextQuantity) ? t.quantityWholeUnit : t.quantityInvalid)
@@ -1150,8 +1203,8 @@ function QuantityControl({ product, quantity, updateQuantity, t, language, promi
     <div className="quantity-entry">
       <div className="quantity-control">
         <button type="button" aria-label={`${t.remove} 1 ${unitLabel} ${productName}`} disabled={quantity <= 0} onClick={() => applyQuantity(Math.max(0, quantity - 1))}>−</button>
-        <label className="visually-hidden" htmlFor={`quantity-${product.id}`}>{`${t.quantity} (${productName})`}</label>
-        <input id={`quantity-${product.id}`} type="number" inputMode={supportsFractions ? 'decimal' : 'numeric'} min={supportsFractions ? '0' : '1'} max="10000" step={supportsFractions ? '0.001' : '1'} placeholder="0" value={draft} onChange={(event) => { setDraft(event.target.value); setHasEdited(true); setError('') }} onBlur={commitQuantity} />
+        <label className="visually-hidden" htmlFor={`quantity-${product.id}-${purchaseUnit.id}`}>{`${t.quantity} (${productName}, ${unitLabel})`}</label>
+        <input id={`quantity-${product.id}-${purchaseUnit.id}`} type="number" inputMode={supportsFractions ? 'decimal' : 'numeric'} min={supportsFractions ? '0' : '1'} max="10000" step={supportsFractions ? '0.001' : '1'} placeholder="0" value={draft} onChange={(event) => { setDraft(event.target.value); setHasEdited(true); setError('') }} onBlur={commitQuantity} />
         <button type="button" aria-label={`${t.add} 1 ${unitLabel} ${productName}`} disabled={quantity >= 10000} onClick={() => adjustQuantity(1)}>+</button>
       </div>
       <span className="quantity-unit">{unitLabel}</span>
@@ -1230,10 +1283,6 @@ function getProductName(product, language) {
   return product.name_en || product.name_hi
 }
 
-function isKilogramUnit(unit) {
-  return ['kg', 'kilogram', 'kilograms'].includes(String(unit || '').toLowerCase())
-}
-
 function getProductUnit(unit, _language, t) {
   const normalizedUnit = String(unit || '').toLowerCase()
   if (isKilogramUnit(normalizedUnit)) return t.productUnitKg
@@ -1293,7 +1342,13 @@ function matchesCategory(category, selectedCategory, product = {}) {
 
 function Cart({ t, language, cartItems, missingCartIds, cart, updateQuantity, subtotal, deliveryCharge, handlingCharge, total, navigate, repeatOrderStatus }) {
   const hasCartItems = cartItems.length > 0 || missingCartIds.length > 0
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.cart}</p><h1>{t.cartReview}</h1></div><a className="text-button" href="#shop">{t.addMoreProduce}</a></div><RepeatOrderFeedback t={t} result={repeatOrderStatus} />{hasCartItems ? <><div className="cart-list">{cartItems.map((product) => { const canOrder = product.is_available && isKilogramUnit(product.unit); const invalidMessage = !product.is_available ? t.currentlyUnavailable : !isKilogramUnit(product.unit) ? t.productMustBeKg : ''; return <div className="cart-line" key={product.id}><div><strong>{getProductName(product, language)}</strong><span>{formatPrice(product.price, language)} / {getProductUnit(product.unit, language, t)}</span></div>{canOrder ? <QuantityControl product={product} quantity={cart[product.id]} updateQuantity={updateQuantity} t={t} language={language} prominentRemove /> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button></div>}{canOrder && <strong>{formatPrice(cart[product.id] * product.price, language)}</strong>}</div>})}{missingCartIds.map((productId) => <div className="cart-line cart-invalid-item" key={productId}><div><strong>{t.removedProduct}</strong><p className="product-unavailable-message">{t.productNoLongerAvailable}</p></div><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0)}>{t.remove}</button></div>)}</div><Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated /><p className="notice-line">{t.finalCharges}</p><button className="primary-button full-button" type="button" onClick={() => navigate('checkout')}>{t.checkout}</button></> : <EmptyState t={t} navigate={navigate} />}</div></section>
+  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.cart}</p><h1>{t.cartReview}</h1></div><a className="text-button" href="#shop">{t.addMoreProduce}</a></div><RepeatOrderFeedback t={t} result={repeatOrderStatus} />{hasCartItems ? <><div className="cart-list">{cartItems.map((product) => {
+    const cartItem = cart[product.id]
+    const selectedUnit = getPurchaseUnit(product, cartItem?.purchase_unit_id)
+    const canOrder = product.is_available && selectedUnit
+    const invalidMessage = !product.is_available ? t.currentlyUnavailable : t.purchaseUnitUnavailable
+    return <div className="cart-line" key={product.id}><div className="cart-product-detail"><strong>{getProductName(product, language)}</strong>{canOrder && <span>{formatPrice(selectedUnit.price, language)} / {getProductUnit(selectedUnit.unit_name, language, t)}</span>}</div>{canOrder ? <QuantityControl key={selectedUnit.id} product={product} purchaseUnit={selectedUnit} quantity={cartItem.quantity} updateQuantity={updateQuantity} t={t} language={language} prominentRemove /> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button></div>}{canOrder && <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong>}</div>
+  })}{missingCartIds.map((productId) => <div className="cart-line cart-invalid-item" key={productId}><div><strong>{t.removedProduct}</strong><p className="product-unavailable-message">{t.productNoLongerAvailable}</p></div><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0)}>{t.remove}</button></div>)}</div><Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated /><p className="notice-line">{t.finalCharges}</p><button className="primary-button full-button" type="button" onClick={() => navigate('checkout')}>{t.checkout}</button></> : <EmptyState t={t} navigate={navigate} />}</div></section>
 }
 
 function RepeatOrderFeedback({ t, result }) {
@@ -1438,10 +1493,6 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
       setError(language === 'hi' ? 'आपकी टोकरी खाली है।' : 'Your cart is empty.')
       return
     }
-    if (Object.values(cart).some((quantity) => !isValidKgQuantity(quantity))) {
-      setError(t.quantityInvalid)
-      return
-    }
     if (
       !selectedAddressId
       || !deliveryWindow
@@ -1458,27 +1509,40 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
     try {
       const currentProducts = await refreshProducts()
       const productsById = new Map(currentProducts.map((product) => [product.id, product]))
-      const invalidProductIds = Object.keys(cart).filter((productId) => {
+      const invalidProductIds = Object.entries(cart).filter(([productId, cartItem]) => {
         const product = productsById.get(productId)
-        return !product?.is_available || !isKilogramUnit(product.unit)
-      })
+        const selectedUnit = getPurchaseUnit(product, cartItem.purchase_unit_id)
+        return !product?.is_available || !selectedUnit || !isValidPurchaseUnitQuantity(cartItem.quantity, selectedUnit.unit_name)
+      }).map(([productId]) => productId)
       if (invalidProductIds.length) {
         const hasArchivedProduct = invalidProductIds.some((productId) => !productsById.has(productId))
         const hasUnavailableProduct = invalidProductIds.some((productId) => productsById.get(productId) && !productsById.get(productId).is_available)
-        const hasNonKilogramProduct = invalidProductIds.some((productId) => {
+        const hasUnavailableUnit = invalidProductIds.some((productId) => {
           const product = productsById.get(productId)
-          return product && !isKilogramUnit(product.unit)
+          return product && !getPurchaseUnit(product, cart[productId]?.purchase_unit_id)
+        })
+        const hasInvalidQuantity = invalidProductIds.some((productId) => {
+          const product = productsById.get(productId)
+          const unit = getPurchaseUnit(product, cart[productId]?.purchase_unit_id)
+          return unit && !isValidPurchaseUnitQuantity(cart[productId]?.quantity, unit.unit_name)
         })
         setError([
           hasArchivedProduct ? t.productNoLongerAvailable : '',
           hasUnavailableProduct ? t.currentlyUnavailable : '',
-          hasNonKilogramProduct ? t.productMustBeKg : '',
+          hasUnavailableUnit ? t.purchaseUnitUnavailable : '',
+          hasInvalidQuantity ? t.quantityInvalid : '',
         ].filter(Boolean).join(' '))
         return
       }
 
       const order = await createOrder({
-        items: Object.entries(cart).map(([productId, quantity]) => ({ product_id: productId, quantity })),
+        items: Object.entries(cart).map(([productId, cartItem]) => ({
+          product_id: productId,
+          ...(productsById.get(productId)?.uses_legacy_purchase_units
+            ? {}
+            : { purchase_unit_id: cartItem.purchase_unit_id }),
+          quantity: cartItem.quantity,
+        })),
         deliveryAddressId: selectedAddressId,
         deliveryWindow,
         paymentMethod,
@@ -1547,7 +1611,16 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
             </div>
             <div className="review-box">
               <h2>{t.review}</h2>
-              {cartItems.map((product) => { const canOrder = product.is_available && isKilogramUnit(product.unit); const invalidMessage = !product.is_available ? t.currentlyUnavailable : !isKilogramUnit(product.unit) ? t.productMustBeKg : ''; return <div className="checkout-review-item" key={product.id}><span>{getProductName(product, language)} · {cart[product.id]} {getProductUnit(product.unit, language, t)}</span>{canOrder ? <strong>{formatPrice(cart[product.id] * product.price, language)}</strong> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button></div>}</div>})}
+              {cartItems.map((product) => {
+                const cartItem = cart[product.id]
+                const selectedUnit = getPurchaseUnit(product, cartItem?.purchase_unit_id)
+                const canOrder = product.is_available && selectedUnit
+                const invalidMessage = !product.is_available ? t.currentlyUnavailable : t.purchaseUnitUnavailable
+                return <div className="checkout-review-item" key={product.id}>
+                  <span>{getProductName(product, language)} · {cartItem.quantity} {selectedUnit ? getProductUnit(selectedUnit.unit_name, language, t) : ''}</span>
+                  {canOrder ? <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button></div>}
+                </div>
+              })}
               {missingCartIds.map((productId) => <div className="checkout-review-item cart-invalid-item" key={productId}><span>{t.removedProduct}</span><div><p className="product-unavailable-message">{t.productNoLongerAvailable}</p><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0)}>{t.remove}</button></div></div>)}
               <Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated />
             </div>
@@ -2355,6 +2428,7 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
   const [products, setProducts] = useState([])
   const [drafts, setDrafts] = useState({})
   const [feedback, setFeedback] = useState({})
+  const [pendingAvailability, setPendingAvailability] = useState({})
   const [loadingState, setLoadingState] = useState('checking')
   const [loadingError, setLoadingError] = useState('')
   const [savingProductId, setSavingProductId] = useState('')
@@ -2424,7 +2498,7 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
         setDrafts(Object.fromEntries(loadedProducts.map((product) => [
           product.id,
           {
-            price: product.price == null ? '' : String(product.price),
+            units: (product.purchase_units || []).map((unit) => ({ ...unit, price: String(unit.price) })),
             isAvailable: Boolean(product.is_available),
           },
         ])))
@@ -2457,51 +2531,62 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
       setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminSaveInProgress } }))
       return
     }
-    if (!isKilogramUnit(product.unit)) {
-      setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminUnitMustBeKg } }))
-      return
-    }
-
     const draft = drafts[product.id]
-    const price = draft?.price.trim() === '' ? Number.NaN : Number(draft?.price)
-    if (!Number.isFinite(price) || price <= 0 || price > 10000000) {
-      setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminInvalidPrice } }))
-      return
-    }
+    if (!draft?.units?.length) return
 
     savingProductIdRef.current = product.id
     setSavingProductId(product.id)
     setFeedback((current) => ({ ...current, [product.id]: null }))
     try {
-      const savedProduct = await updateProductListing(product.id, price, draft.isAvailable)
-      const savedRow = Array.isArray(savedProduct) ? savedProduct[0] : savedProduct
-      const hasSavedRow = savedRow && typeof savedRow === 'object' && !Array.isArray(savedRow)
-      const canUseSavedRow = hasSavedRow
-        && (!Object.prototype.hasOwnProperty.call(savedRow, 'id') || savedRow.id === product.id)
-      const savedFields = ['name_en', 'name_hi', 'category', 'unit', 'price', 'is_available']
+      const { savedUnits, savedProduct, availabilityError } = await saveProductUnitsAndAvailability({
+        productId: product.id,
+        units: draft.units,
+        isAvailable: draft.isAvailable,
+        saveUnits: saveAdminProductUnits,
+        saveAvailability: updateAdminProductAvailability,
+      })
+      const activeUnit = (savedUnits || []).filter((unit) => unit.is_active).sort((left, right) => left.sort_order - right.sort_order)[0]
+      const persistedAvailability = availabilityError
+        ? product.is_available
+        : typeof savedProduct?.is_available === 'boolean'
+          ? savedProduct.is_available
+          : draft.isAvailable
 
       setProducts((current) => current.map((currentProduct) => {
         if (currentProduct.id !== product.id) return currentProduct
-
-        const updatedProduct = { ...currentProduct }
-        if (canUseSavedRow) {
-          for (const field of savedFields) {
-            if (Object.prototype.hasOwnProperty.call(savedRow, field)) {
-              updatedProduct[field] = savedRow[field]
-            }
-          }
+        return {
+          ...currentProduct,
+          ...(savedProduct && typeof savedProduct === 'object' ? savedProduct : {}),
+          unit: activeUnit?.unit_name || currentProduct.unit,
+          price: activeUnit?.price ?? currentProduct.price,
+          is_available: persistedAvailability,
+          purchase_units: savedUnits,
         }
-
-        updatedProduct.id = currentProduct.id
-        if (!canUseSavedRow || !Object.prototype.hasOwnProperty.call(savedRow, 'price')) {
-          updatedProduct.price = price
-        }
-        if (!canUseSavedRow || !Object.prototype.hasOwnProperty.call(savedRow, 'is_available')) {
-          updatedProduct.is_available = draft.isAvailable
-        }
-        return updatedProduct
       }))
-      setFeedback((current) => ({ ...current, [product.id]: { type: 'success', message: t.adminSaved } }))
+      setDrafts((current) => ({
+        ...current,
+        [product.id]: {
+          units: savedUnits.map((unit) => ({ ...unit, price: String(unit.price) })),
+          isAvailable: persistedAvailability,
+        },
+      }))
+      if (availabilityError) {
+        setPendingAvailability((current) => ({ ...current, [product.id]: draft.isAvailable }))
+        setFeedback((current) => ({
+          ...current,
+          [product.id]: {
+            type: 'error',
+            message: `${t.adminPartialSave} ${availabilityError?.message || ''}`.trim(),
+          },
+        }))
+      } else {
+        setPendingAvailability((current) => {
+          const next = { ...current }
+          delete next[product.id]
+          return next
+        })
+        setFeedback((current) => ({ ...current, [product.id]: { type: 'success', message: t.adminSaved } }))
+      }
     } catch (error) {
       console.error('Unable to update admin product listing', error)
       setFeedback((current) => ({
@@ -2517,16 +2602,58 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
     }
   }
 
+  const retryAvailabilitySave = async (product) => {
+    if (savingProductIdRef.current) {
+      setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminSaveInProgress } }))
+      return
+    }
+
+    const isAvailable = pendingAvailability[product.id]
+    if (typeof isAvailable !== 'boolean') return
+
+    savingProductIdRef.current = product.id
+    setSavingProductId(product.id)
+    setFeedback((current) => ({ ...current, [product.id]: null }))
+    try {
+      const savedProduct = await updateAdminProductAvailability(product.id, isAvailable)
+      const persistedAvailability = typeof savedProduct?.is_available === 'boolean'
+        ? savedProduct.is_available
+        : isAvailable
+      setProducts((current) => current.map((currentProduct) => (
+        currentProduct.id === product.id
+          ? { ...currentProduct, is_available: persistedAvailability }
+          : currentProduct
+      )))
+      setDrafts((current) => ({
+        ...current,
+        [product.id]: { ...current[product.id], isAvailable: persistedAvailability },
+      }))
+      setPendingAvailability((current) => {
+        const next = { ...current }
+        delete next[product.id]
+        return next
+      })
+      setFeedback((current) => ({ ...current, [product.id]: { type: 'success', message: t.adminSaved } }))
+    } catch (error) {
+      console.error('Unable to finish admin product availability update', error)
+      setFeedback((current) => ({
+        ...current,
+        [product.id]: {
+          type: 'error',
+          message: `${t.adminAvailabilityRetryError}${error?.message ? ` ${error.message}` : ''}`,
+        },
+      }))
+    } finally {
+      savingProductIdRef.current = ''
+      setSavingProductId('')
+    }
+  }
+
   const setProductArchived = async (product, isArchived) => {
     if (savingProductIdRef.current) {
       setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminSaveInProgress } }))
       return
     }
-    if (!isArchived && !isKilogramUnit(product.unit)) {
-      setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminUnitMustBeKg } }))
-      return
-    }
-
     savingProductIdRef.current = product.id
     setSavingProductId(product.id)
     setFeedback((current) => ({ ...current, [product.id]: null }))
@@ -2587,7 +2714,10 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
     setProducts((current) => [...current, activeProduct].sort((left, right) => left.name_en.localeCompare(right.name_en)))
     setDrafts((current) => ({
       ...current,
-      [activeProduct.id]: { price: String(activeProduct.price ?? ''), isAvailable: Boolean(activeProduct.is_available) },
+      [activeProduct.id]: {
+        units: (activeProduct.purchase_units || []).map((unit) => ({ ...unit, price: String(unit.price) })),
+        isAvailable: Boolean(activeProduct.is_available),
+      },
     }))
   }
 
@@ -2600,6 +2730,8 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
       language={language}
       onSignOut={onSignOut}
       products={products}
+      pendingAvailability={pendingAvailability}
+      retryAvailabilitySave={retryAvailabilitySave}
       saveProduct={saveProduct}
       setProductArchived={setProductArchived}
       savingProductId={savingProductId}
@@ -2611,7 +2743,7 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
   )
 }
 
-function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, language, onSignOut, products, saveProduct, setProductArchived, savingProductId, session, setActiveSection, t, updateDraft }) {
+function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, language, onSignOut, products, pendingAvailability, retryAvailabilitySave, saveProduct, setProductArchived, savingProductId, session, setActiveSection, t, updateDraft }) {
   const [productSearch, setProductSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [availabilityFilter, setAvailabilityFilter] = useState('all')
@@ -2701,29 +2833,40 @@ function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, la
                           </div>
                           <dl className="admin-product-meta">
                             <div><dt>{t.adminCategory}</dt><dd>{product.category || '—'}</dd></div>
-                            <div><dt>{t.adminUnit}</dt><dd>{getProductUnit(product.unit, language, t)}</dd></div>
-                            <div><dt>{t.adminCurrentPrice}</dt><dd>{formatPrice(product.price, language)} / {getProductUnit(product.unit, language, t)}</dd></div>
+                            <div className="admin-unit-price-list"><dt>{t.adminUnitPrices}</dt><dd>{(product.purchase_units || []).map((unit) => <span className={unit.is_active ? '' : 'inactive-unit'} key={unit.id}>{unit.unit_name}: {formatPrice(unit.price, language)}{unit.is_active ? '' : ` · ${t.adminUnitInactive}`}</span>)}</dd></div>
                           </dl>
-                          {!isKilogramUnit(product.unit) && <p className="auth-feedback error" role="alert">{t.adminUnitMustBeKg}</p>}
                           {!productIsArchived && <div className="admin-product-controls">
-                            <label htmlFor={`admin-price-${product.id}`}>
-                              {t.adminPricePerKg}
-                              <input id={`admin-price-${product.id}`} type="number" min="0.01" max="10000000" step="any" value={draft?.price || ''} onChange={(event) => updateDraft(product.id, { price: event.target.value })} disabled={!isKilogramUnit(product.unit) || savingProductId === product.id} />
-                            </label>
+                            <AdminPurchaseUnitEditor
+                              units={draft?.units || []}
+                              disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}
+                              t={t}
+                              onChange={(units) => updateDraft(product.id, { units })}
+                            />
                             <label className="checkbox-label" htmlFor={`admin-available-${product.id}`}>
-                              <input id={`admin-available-${product.id}`} type="checkbox" checked={draft?.isAvailable || false} onChange={(event) => updateDraft(product.id, { isAvailable: event.target.checked })} disabled={!isKilogramUnit(product.unit) || savingProductId === product.id} />
+                              <input id={`admin-available-${product.id}`} type="checkbox" checked={draft?.isAvailable || false} onChange={(event) => updateDraft(product.id, { isAvailable: event.target.checked })} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)} />
                               {t.adminAvailable}
                             </label>
-                            <button className="primary-button" type="button" onClick={() => saveProduct(product)} disabled={!isKilogramUnit(product.unit) || savingProductId === product.id}>
+                            <button className="primary-button" type="button" onClick={() => saveProduct(product)} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}>
                               {savingProductId === product.id ? t.adminSaving : t.adminSave}
                             </button>
                           </div>}
                           <div className="admin-product-actions">
                             {productIsArchived
-                              ? <button className="secondary-button" type="button" onClick={() => confirmArchiveChange(product, false)} disabled={!isKilogramUnit(product.unit) || savingProductId === product.id}>{savingProductId === product.id ? t.adminSaving : t.adminRestoreProduct}</button>
-                              : <button className="text-button danger-button" type="button" onClick={() => confirmArchiveChange(product, true)} disabled={savingProductId === product.id}>{savingProductId === product.id ? t.adminSaving : t.adminArchiveProduct}</button>}
+                              ? <button className="secondary-button" type="button" onClick={() => confirmArchiveChange(product, false)} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}>{savingProductId === product.id ? t.adminSaving : t.adminRestoreProduct}</button>
+                              : <button className="text-button danger-button" type="button" onClick={() => confirmArchiveChange(product, true)} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}>{savingProductId === product.id ? t.adminSaving : t.adminArchiveProduct}</button>}
                           </div>
-                          {productFeedback && <p className={`auth-feedback ${productFeedback.type}`} role={productFeedback.type === 'error' ? 'alert' : 'status'}>{productFeedback.message}</p>}
+                          {productFeedback && !Object.prototype.hasOwnProperty.call(pendingAvailability, product.id) && <p className={`auth-feedback ${productFeedback.type}`} role={productFeedback.type === 'success' ? 'status' : 'alert'}>{productFeedback.message}</p>}
+                          {Object.prototype.hasOwnProperty.call(pendingAvailability, product.id) && <>
+                            <p className="auth-feedback error" role="alert">{productFeedback?.type === 'error' ? productFeedback.message : t.adminPartialSave}</p>
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              onClick={() => retryAvailabilitySave(product)}
+                              disabled={savingProductId === product.id}
+                            >
+                              {savingProductId === product.id ? t.adminRetryingAvailability : t.adminRetryAvailability}
+                            </button>
+                          </>}
                         </div>
                       </article>
                     )
@@ -2737,6 +2880,35 @@ function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, la
       </div>
     </div>
   )
+}
+
+function AdminPurchaseUnitEditor({ units, disabled, t, onChange }) {
+  const updateUnit = (index, changes) => {
+    onChange(units.map((unit, unitIndex) => unitIndex === index ? { ...unit, ...changes } : unit))
+  }
+  const moveUnit = (index, direction) => {
+    const targetIndex = index + direction
+    if (targetIndex < 0 || targetIndex >= units.length) return
+    const nextUnits = [...units]
+    ;[nextUnits[index], nextUnits[targetIndex]] = [nextUnits[targetIndex], nextUnits[index]]
+    onChange(nextUnits)
+  }
+  const addUnit = () => onChange([...units, { unit_name: '', price: '', is_active: true }])
+
+  return <div className="admin-unit-editor">
+    <h3>{t.adminUnitPrices}</h3>
+    {units.map((unit, index) => <div className={`admin-unit-row${unit.is_active ? '' : ' inactive'}`} key={unit.id || `new-unit-${index}`}>
+      <label>{t.adminUnitName}<input type="text" maxLength="40" value={unit.unit_name || ''} onChange={(event) => updateUnit(index, { unit_name: event.target.value })} disabled={disabled} required /></label>
+      <label>{t.adminIndependentPrice}<input type="number" min="0.01" max="10000000" step="0.01" value={unit.price ?? ''} onChange={(event) => updateUnit(index, { price: event.target.value })} disabled={disabled} required /></label>
+      <label className="checkbox-label admin-unit-active"><input type="checkbox" checked={Boolean(unit.is_active)} onChange={(event) => updateUnit(index, { is_active: event.target.checked })} disabled={disabled} />{t.adminUnitActive}</label>
+      <div className="admin-unit-order-controls">
+        <button type="button" title={t.adminMoveUnitUp} aria-label={`${t.adminMoveUnitUp}: ${unit.unit_name || index + 1}`} onClick={() => moveUnit(index, -1)} disabled={disabled || index === 0}>↑</button>
+        <button type="button" title={t.adminMoveUnitDown} aria-label={`${t.adminMoveUnitDown}: ${unit.unit_name || index + 1}`} onClick={() => moveUnit(index, 1)} disabled={disabled || index === units.length - 1}>↓</button>
+        {!unit.id && <button type="button" title={t.adminRemoveNewUnit} aria-label={`${t.adminRemoveNewUnit}: ${unit.unit_name || index + 1}`} onClick={() => onChange(units.filter((_, unitIndex) => unitIndex !== index))} disabled={disabled}>×</button>}
+      </div>
+    </div>)}
+    <button className="secondary-button admin-add-unit" type="button" onClick={addUnit} disabled={disabled}>{t.adminAddUnit}</button>
+  </div>
 }
 
 const ADMIN_ORDER_PAGE_SIZE = 25
@@ -3284,7 +3456,7 @@ function AdminDashboard({ products, t }) {
 }
 
 function AdminCreateProductForm({ t, onCreated }) {
-  const createEmptyDraft = () => ({ nameEn: '', nameHi: '', category: '', price: '', isAvailable: true, imageFile: null })
+  const createEmptyDraft = () => ({ nameEn: '', nameHi: '', category: '', units: [{ unit_name: 'kg', price: '', is_active: true }], isAvailable: true, imageFile: null })
   const [draft, setDraft] = useState(createEmptyDraft)
   const [creating, setCreating] = useState(false)
   const [feedback, setFeedback] = useState(null)
@@ -3305,13 +3477,8 @@ function AdminCreateProductForm({ t, onCreated }) {
     event.preventDefault()
     setFeedback(null)
 
-    if (!draft.nameEn.trim() || !draft.nameHi.trim() || !draft.category || !draft.price.trim()) {
+    if (!draft.nameEn.trim() || !draft.nameHi.trim() || !draft.category) {
       setFeedback({ type: 'error', message: t.adminProductRequired })
-      return
-    }
-    const price = Number(draft.price)
-    if (!Number.isFinite(price) || price <= 0 || price > 10000000) {
-      setFeedback({ type: 'error', message: t.adminInvalidProductPrice })
       return
     }
     if (draft.imageFile && !['image/jpeg', 'image/png', 'image/webp'].includes(draft.imageFile.type)) {
@@ -3333,7 +3500,7 @@ function AdminCreateProductForm({ t, onCreated }) {
         nameEn: draft.nameEn,
         nameHi: draft.nameHi,
         category: draft.category,
-        price,
+        units: draft.units,
         imagePath: uploadedPath,
         isAvailable: draft.isAvailable,
       })
@@ -3370,10 +3537,10 @@ function AdminCreateProductForm({ t, onCreated }) {
         <label htmlFor="admin-new-name-en">{t.adminNameEnglish}<input id="admin-new-name-en" value={draft.nameEn} onChange={(event) => updateField('nameEn', event.target.value)} required /></label>
         <label htmlFor="admin-new-name-hi">{t.adminNameHindi}<input id="admin-new-name-hi" value={draft.nameHi} onChange={(event) => updateField('nameHi', event.target.value)} required /></label>
         <label htmlFor="admin-new-category">{t.adminCategory}<select id="admin-new-category" value={draft.category} onChange={(event) => updateField('category', event.target.value)} required><option value="">{t.adminSelectCategory}</option>{categories.map((category) => <option key={category.value} value={category.value}>{category.label}</option>)}</select></label>
-        <label htmlFor="admin-new-price">{t.adminPricePerKg}<input id="admin-new-price" type="number" min="0.01" max="10000000" step="any" value={draft.price} onChange={(event) => updateField('price', event.target.value)} required /></label>
         <label className="checkbox-label admin-create-availability" htmlFor="admin-new-available"><input id="admin-new-available" type="checkbox" checked={draft.isAvailable} onChange={(event) => updateField('isAvailable', event.target.checked)} />{t.adminAvailable}</label>
         <label className="admin-create-image" htmlFor="admin-new-image">{t.adminProductImage}<input id="admin-new-image" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updateField('imageFile', event.target.files?.[0] || null)} /><span className="notice-line">{draft.imageFile?.name || t.adminOptionalImage}</span></label>
       </div>
+      <AdminPurchaseUnitEditor units={draft.units} disabled={creating} t={t} onChange={(units) => updateField('units', units)} />
       {feedback && <p className={`auth-feedback ${feedback.type}`} role={feedback.type === 'error' ? 'alert' : 'status'}>{feedback.message}</p>}
       <button className="primary-button" type="submit" disabled={creating}>{creating ? t.adminCreatingProduct : t.adminCreateProduct}</button>
     </form>
@@ -3382,10 +3549,6 @@ function AdminCreateProductForm({ t, onCreated }) {
 
 function PricingView({ t }) {
   return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.commercialApproach}</p><h1>{t.pricingTitle}</h1></div></div><p className="lead-copy">{t.pricingText}</p><div className="plain-panel"><h2>{t.transactionPilot}</h2><div className="table-list"><div><span>{t.productPrice}</span><strong>{t.checkBeforeOrder}</strong></div><div><span>{t.delivery} {t.handling}</span><strong>{t.separateShown}</strong></div><div><span>{t.volumeQuality}</span><strong>{t.discussWithBusiness}</strong></div><div><span>{t.paymentBilling}</span><strong>{t.backendPending}</strong></div></div></div></div></section>
-}
-
-function PolicyPage({ title, children }) {
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{BRAND_NAME}</p><h1>{title}</h1></div></div><div className="policy-copy">{children}</div></div></section>
 }
 
 function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthenticated }) {
@@ -3641,8 +3804,15 @@ function EmptyState({ t, navigate }) {
   return <div className="empty-state"><h2>{t.empty}</h2><p>{t.priceNote}</p><button className="primary-button" type="button" onClick={() => navigate('shop')}>{t.browse}</button></div>
 }
 
-function Footer({ t }) {
-  return <footer className="site-footer"><div className="content-width footer-layout"><div><strong className="footer-wordmark">{BRAND_NAME}</strong><p>{t.routeHome}</p><p className="footer-company">{t.footerCompanyPrefix} {PARENT_COMPANY}</p><p>{t.footerDescription}</p></div><div className="footer-links"><a href="#contact">{t.helpContact}</a><a href="#supplier">{t.supplierRegistration}</a><a href="#terms">{t.termsLink}</a><a href="#privacy">{t.privacyLink}</a><a href="#refund-policy">{t.refundLink}</a><a href="#delivery-policy">{t.deliveryLink}</a></div></div></footer>
+function Footer({ t, navigate }) {
+  const handleNavigation = (event, route) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    navigate(route)
+    window.scrollTo(0, 0)
+  }
+
+  return <footer className="site-footer"><div className="content-width footer-layout"><div><strong className="footer-wordmark">{BRAND_NAME}</strong><p>{t.routeHome}</p><p className="footer-company">{t.footerCompanyPrefix} {PARENT_COMPANY}</p><p>{t.footerDescription}</p></div><nav className="footer-links" aria-label={t.footerNavigation}><a href="/contact" onClick={(event) => handleNavigation(event, 'contact')}>{t.helpContact}</a><a href="/supplier-registration" onClick={(event) => handleNavigation(event, 'supplier-registration')}>{t.supplierRegistration}</a><a href="/terms" onClick={(event) => handleNavigation(event, 'terms')}>{t.termsLink}</a><a href="/privacy" onClick={(event) => handleNavigation(event, 'privacy')}>{t.privacyLink}</a><a href="/refund-policy" onClick={(event) => handleNavigation(event, 'refund-policy')}>{t.refundLink}</a><a href="/delivery-policy" onClick={(event) => handleNavigation(event, 'delivery-policy')}>{t.deliveryLink}</a></nav></div></footer>
 }
 
 export default App

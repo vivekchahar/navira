@@ -1,0 +1,380 @@
+.information-page {
+  min-height: 60vh;
+  padding-top: 54px;
+  padding-bottom: 64px;
+}
+
+.information-content {
+  max-width: 1020px;
+}
+
+.information-heading {
+  max-width: 780px;
+  margin-bottom: 30px;
+}
+
+.information-heading h1 {
+  font-size: clamp(2.2rem, 4vw, 3.5rem);
+  line-height: 1.08;
+}
+
+.information-intro {
+  max-width: 720px;
+  margin-top: 16px;
+  color: var(--muted);
+  font-size: 1.08rem;
+  line-height: 1.7;
+}
+
+.information-notice {
+  margin: 0 0 30px;
+  padding: 14px 16px;
+  border-left: 3px solid var(--rust);
+  background: #eee8dc;
+  color: #4a514b;
+  line-height: 1.6;
+}
+
+.contact-options {
+  margin: 0 0 38px;
+  padding: 22px 0 26px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.contact-options-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.contact-options-heading h2 {
+  font-size: 1.45rem;
+}
+
+.contact-options-heading p {
+  margin-top: 6px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.contact-call-heading {
+  margin: 20px 0 12px;
+  color: var(--ink);
+  font-size: 1rem;
+}
+
+.contact-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.contact-option {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.contact-option-details {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+
+.contact-option-icon {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--green-light);
+  color: var(--green);
+}
+
+.contact-option-icon svg,
+.contact-whatsapp svg {
+  width: 21px;
+  height: 21px;
+}
+
+.contact-phone {
+  color: var(--ink);
+  font-size: 1.05rem;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.contact-phone:hover {
+  color: var(--green);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.contact-whatsapp {
+  display: inline-flex;
+  min-height: 44px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--green);
+  border-radius: 4px;
+  color: var(--green);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.contact-whatsapp:hover {
+  background: var(--green-light);
+}
+
+.information-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.whatsapp-submission {
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.whatsapp-submission .information-form-message {
+  margin-top: 0;
+}
+
+.whatsapp-recipient-links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.whatsapp-submit-link {
+  min-width: 0;
+  justify-content: flex-start;
+  line-height: 1.4;
+}
+
+.whatsapp-submission .information-hint {
+  margin-top: 12px;
+}
+
+.information-form-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(260px, .9fr);
+  gap: 48px;
+  align-items: start;
+}
+
+.information-form {
+  min-width: 0;
+  padding: 24px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.information-form h2,
+.information-aside h2 {
+  margin-bottom: 14px;
+  font-size: 1.45rem;
+}
+
+.information-form label {
+  display: block;
+  margin: 16px 0;
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.information-form input,
+.information-form select,
+.information-form textarea {
+  font-weight: 400;
+}
+
+.information-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 18px;
+}
+
+.information-aside {
+  min-width: 0;
+}
+
+.information-faq {
+  border-top: 1px solid var(--line);
+  padding: 14px 0;
+}
+
+.information-faq:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+.information-faq summary {
+  color: var(--ink);
+  font-weight: 700;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.information-faq p {
+  margin-top: 10px;
+  color: var(--muted);
+  line-height: 1.65;
+}
+
+.information-form-message {
+  margin: 16px 0;
+  color: var(--green);
+  line-height: 1.55;
+}
+
+.information-form-message.error {
+  color: #884b38;
+}
+
+.supplier-form {
+  max-width: 820px;
+}
+
+.information-categories {
+  margin: 18px 0;
+  padding: 0;
+  border: 0;
+}
+
+.information-categories legend {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.information-categories > p,
+.information-hint {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: .9rem;
+  line-height: 1.5;
+}
+
+.information-checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 18px;
+  margin-top: 12px;
+}
+
+.information-form .information-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  font-weight: 500;
+}
+
+.information-checkbox input {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--green);
+}
+
+.policy-document {
+  border-top: 1px solid var(--line);
+}
+
+.policy-section {
+  padding: 22px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.policy-section h2 {
+  margin-bottom: 8px;
+  font-size: 1.35rem;
+}
+
+.policy-section p {
+  max-width: 820px;
+  color: var(--muted);
+  line-height: 1.75;
+}
+
+@media (max-width: 720px) {
+  .information-page {
+    padding-top: 38px;
+    padding-bottom: 44px;
+  }
+
+  .information-heading h1 {
+    font-size: 2.35rem;
+  }
+
+  .information-form-layout {
+    grid-template-columns: 1fr;
+    gap: 34px;
+  }
+
+  .contact-options-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .whatsapp-recipient-links {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .information-field-grid,
+  .information-checkbox-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .information-notice {
+    padding: 12px;
+  }
+
+  .contact-option {
+    gap: 8px;
+    padding: 12px;
+  }
+
+  .contact-option-details {
+    gap: 8px;
+  }
+
+  .contact-option-icon {
+    width: 38px;
+    height: 38px;
+  }
+
+  .contact-phone {
+    font-size: .96rem;
+  }
+
+  .contact-whatsapp {
+    gap: 6px;
+    padding: 8px;
+    font-size: .9rem;
+  }
+
+  .contact-whatsapp svg {
+    width: 18px;
+    height: 18px;
+  }
+}

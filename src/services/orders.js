@@ -23,11 +23,19 @@ export async function createOrder({ items, deliveryAddressId, deliveryWindow, pa
     throw new Error('The order service returned an invalid order response')
   }
 
-  const { data: persistedItems, error: itemsError } = await supabase
+  let { data: persistedItems, error: itemsError } = await supabase
     .from('order_items')
-    .select('product_id, quantity')
+    .select('product_id, purchase_unit_id, quantity')
     .eq('order_id', order.id)
 
+  if (isMissingPurchaseUnitColumn(itemsError)) {
+    const legacyResult = await supabase
+      .from('order_items')
+      .select('product_id, quantity')
+      .eq('order_id', order.id)
+    persistedItems = legacyResult.data
+    itemsError = legacyResult.error
+  }
   if (itemsError) {
     throw new Error(`The created order could not be verified: ${itemsError.message}`)
   }
@@ -54,11 +62,19 @@ export async function getBuyerOrders() {
   const orders = data || []
   if (!orders.length) return orders
 
-  const { data: items, error: itemsError } = await supabase
+  let { data: items, error: itemsError } = await supabase
     .from('order_items')
-    .select('id, order_id, product_id, product_name, product_unit, quantity, unit_price, line_total')
+    .select('id, order_id, product_id, purchase_unit_id, product_name, product_unit, quantity, unit_price, line_total')
     .in('order_id', orders.map((order) => order.id))
 
+  if (isMissingPurchaseUnitColumn(itemsError)) {
+    const legacyResult = await supabase
+      .from('order_items')
+      .select('id, order_id, product_id, product_name, product_unit, quantity, unit_price, line_total')
+      .in('order_id', orders.map((order) => order.id))
+    items = legacyResult.data
+    itemsError = legacyResult.error
+  }
   if (itemsError) {
     throw itemsError
   }
@@ -103,4 +119,10 @@ export async function getBuyerOrder(orderId) {
   }
 
   return { order, items: items || [] }
+}
+
+function isMissingPurchaseUnitColumn(error) {
+  const message = String(error?.message || '')
+  return ['42703', 'PGRST204'].includes(error?.code)
+    && /purchase_unit_id/i.test(message)
 }

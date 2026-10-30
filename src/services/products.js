@@ -1,16 +1,17 @@
 
 import { supabase } from '../lib/supabaseClient'
+import { isMissingPurchaseUnitSchema, validatePurchaseUnitDrafts, withLegacyPurchaseUnits } from './purchaseUnits.js'
 
-const MIN_PRODUCT_PRICE = 0
-const MAX_PRODUCT_PRICE = 10000000
-const PRODUCT_SELLING_UNIT = 'kg'
 const MAX_PRODUCT_IMAGE_SIZE = 5 * 1024 * 1024
 const productImageExtensions = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
 }
-const productColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at'
+const productColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at, purchase_units:product_purchase_units(id, product_id, unit_name, price, is_active, sort_order, created_at, updated_at)'
+const buyerProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, purchase_units:product_purchase_units(id, product_id, unit_name, price, is_active, sort_order)'
+const legacyAdminProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at'
+const legacyBuyerProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived'
 
 let productsRequest
 
@@ -27,15 +28,25 @@ export async function getProducts() {
     productsRequest = (async () => {
       const { data, error } = await supabase
         .from('products')
-        .select('id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived')
+        .select(buyerProductColumns)
         .eq('is_archived', false)
         .order('name_en')
 
       if (error) {
+        if (isMissingPurchaseUnitSchema(error)) {
+          const legacyResult = await supabase
+            .from('products')
+            .select(legacyBuyerProductColumns)
+            .eq('is_archived', false)
+            .order('name_en')
+
+          if (legacyResult.error) throw legacyResult.error
+          return withLegacyPurchaseUnits(legacyResult.data)
+        }
         throw error
       }
 
-      return data ?? []
+      return withPurchaseUnitsInAdminOrder(data)
     })()
   }
 
@@ -55,10 +66,19 @@ export async function getAdminProducts() {
     .order('name_en')
 
   if (error) {
+    if (isMissingPurchaseUnitSchema(error)) {
+      const legacyResult = await supabase
+        .from('products')
+        .select(legacyAdminProductColumns)
+        .order('name_en')
+
+      if (legacyResult.error) throw legacyResult.error
+      return withLegacyPurchaseUnits(legacyResult.data)
+    }
     throw error
   }
 
-  return data ?? []
+  return withPurchaseUnitsInAdminOrder(data)
 }
 
 export async function findAdminProductByImagePath(imagePath) {
@@ -85,7 +105,22 @@ export async function findAdminProductByImagePath(imagePath) {
     .select(productColumns)
     .eq('image_url', imagePath)
     .limit(2)
-  if (error) throw error
+  if (error) {
+    if (isMissingPurchaseUnitSchema(error)) {
+      const legacyResult = await supabase
+        .from('products')
+        .select(legacyAdminProductColumns)
+        .eq('image_url', imagePath)
+        .limit(2)
+      if (legacyResult.error) throw legacyResult.error
+      const legacyProducts = withLegacyPurchaseUnits(legacyResult.data ?? [])
+      if (legacyProducts.length > 1) {
+        throw new Error('The image path is referenced by multiple products and needs administrator review.')
+      }
+      return legacyProducts[0] ?? null
+    }
+    throw error
+  }
   if ((data ?? []).length > 1) {
     throw new Error('The image path is referenced by multiple products and needs administrator review.')
   }
@@ -136,24 +171,7 @@ export async function removeUploadedProductImage(objectPath) {
   }
 }
 
-function parseProductPrice(price) {
-  const value = typeof price === 'number'
-    ? price
-    : typeof price === 'string' && price.trim() !== ''
-      ? Number(price)
-      : Number.NaN
-
-  if (!Number.isFinite(value)) {
-    throw new Error('Enter a valid product price.')
-  }
-  if (value <= MIN_PRODUCT_PRICE || value > MAX_PRODUCT_PRICE) {
-    throw new Error(`Product price must be greater than ${MIN_PRODUCT_PRICE} and no more than ${MAX_PRODUCT_PRICE}.`)
-  }
-
-  return value
-}
-
-export async function createAdminProduct({ nameEn, nameHi, category, price, imagePath, isAvailable }) {
+export async function createAdminProduct({ nameEn, nameHi, category, units, imagePath, isAvailable }) {
   requireSupabase()
 
   const normalizedNameEn = String(nameEn || '').trim()
@@ -169,12 +187,12 @@ export async function createAdminProduct({ nameEn, nameHi, category, price, imag
     throw new Error('The product image path is invalid.')
   }
 
-  const { data, error } = await supabase.rpc('admin_create_product', {
+  const validatedUnits = validateUnits(units)
+  const { data, error } = await supabase.rpc('admin_create_product_with_units', {
     p_name_en: normalizedNameEn,
     p_name_hi: normalizedNameHi,
     p_category: normalizedCategory,
-    p_unit: PRODUCT_SELLING_UNIT,
-    p_price: parseProductPrice(price),
+    p_units: validatedUnits,
     p_image_url: imagePath || null,
     p_is_available: isAvailable,
   })
@@ -183,10 +201,30 @@ export async function createAdminProduct({ nameEn, nameHi, category, price, imag
     throw error
   }
 
-  return Array.isArray(data) ? data[0] : data
+  const createdProduct = Array.isArray(data) ? data[0] : data
+  if (!createdProduct?.id) return createdProduct
+
+  const { data: savedProduct, error: savedProductError } = await supabase
+    .from('products')
+    .select(productColumns)
+    .eq('id', createdProduct.id)
+    .single()
+  if (savedProductError) {
+    if (isMissingPurchaseUnitSchema(savedProductError)) {
+      const { data: legacyProduct, error: legacyProductError } = await supabase
+        .from('products')
+        .select(legacyAdminProductColumns)
+        .eq('id', createdProduct.id)
+        .single()
+      if (legacyProductError) throw legacyProductError
+      return withLegacyPurchaseUnits([legacyProduct])[0]
+    }
+    throw savedProductError
+  }
+  return withPurchaseUnitsInAdminOrder([savedProduct])[0]
 }
 
-export async function updateProductListing(productId, price, isAvailable) {
+export async function updateAdminProductAvailability(productId, isAvailable) {
   requireSupabase()
 
   if (!productId) {
@@ -196,9 +234,8 @@ export async function updateProductListing(productId, price, isAvailable) {
     throw new Error('Product availability must be true or false.')
   }
 
-  const { data, error } = await supabase.rpc('admin_update_product_listing', {
+  const { data, error } = await supabase.rpc('admin_update_product_availability', {
     p_product_id: productId,
-    p_price: parseProductPrice(price),
     p_is_available: isAvailable,
   })
 
@@ -207,6 +244,19 @@ export async function updateProductListing(productId, price, isAvailable) {
   }
 
   return data
+}
+
+export async function saveAdminProductUnits(productId, units) {
+  requireSupabase()
+  if (!productId) throw new Error('A product ID is required to save purchase units.')
+
+  const validatedUnits = validateUnits(units, true)
+  const { data, error } = await supabase.rpc('admin_save_product_purchase_units', {
+    p_product_id: productId,
+    p_units: validatedUnits,
+  })
+  if (error) throw error
+  return data ?? []
 }
 
 export async function archiveProductListing(productId) {
@@ -243,4 +293,22 @@ export async function restoreProductListing(productId) {
   }
 
   return Array.isArray(data) ? data[0] : data
+}
+
+function validateUnits(units, includeIds = false) {
+  const validation = validatePurchaseUnitDrafts(units)
+  if (validation.error) throw new Error(validation.error)
+  return validation.value.map(({ option_id, ...unit }) => includeIds
+    ? { ...unit, option_id }
+    : unit)
+}
+
+function withPurchaseUnitsInAdminOrder(products) {
+  return (products ?? []).map((product) => ({
+    ...product,
+    purchase_units: [...(product.purchase_units || [])].sort((left, right) => (
+      Number(left.sort_order) - Number(right.sort_order)
+      || String(left.unit_name).localeCompare(String(right.unit_name))
+    )),
+  }))
 }

@@ -33,31 +33,31 @@ test('repeat order loads the newest buyer-scoped order with its saved product ID
   assert.equal(findMostRecentOrderWithItems([newest, older]), newest)
   assert.match(ordersService, /\.order\('created_at', \{ ascending: false \}\)/)
   assert.match(ordersService, /getMostRecentBuyerOrderWithItems\(\)[\s\S]*getBuyerOrders\(\)[\s\S]*findMostRecentOrderWithItems\(orders\)/)
-  assert.match(ordersService, /product_id, product_name, product_unit, quantity/)
+  assert.match(ordersService, /product_id, purchase_unit_id, product_name, product_unit, quantity/)
   assert.doesNotMatch(ordersService.match(/export async function getBuyerOrders\(\)[\s\S]*?export async function getMostRecentBuyerOrderWithItems/)?.[0] || '', /\.eq\(['"]buyer_id['"]/)
 })
 
-test('repeat order only adds the matching available, unarchived kilogram catalogue product', () => {
+test('repeat order only adds the matching available, unarchived active purchase unit', () => {
   const order = {
     items: [
-      { product_id: 'available', product_name: 'Potato', product_unit: 'kg', quantity: 12.5 },
-      { product_id: 'available', product_name: 'Potato', product_unit: 'kg', quantity: 1.5 },
-      { product_id: 'unavailable', product_name: 'Onion', product_unit: 'kg', quantity: 4 },
-      { product_id: 'archived', product_name: 'Tomato', product_unit: 'kg', quantity: 2 },
-      { product_id: 'changed-unit', product_name: 'Banana', product_unit: 'kg', quantity: 3 },
+      { product_id: 'available', purchase_unit_id: 'available-kg', product_name: 'Potato', product_unit: 'kg', quantity: 12.5 },
+      { product_id: 'available', purchase_unit_id: 'available-kg', product_name: 'Potato', product_unit: 'kg', quantity: 1.5 },
+      { product_id: 'unavailable', purchase_unit_id: 'unavailable-kg', product_name: 'Onion', product_unit: 'kg', quantity: 4 },
+      { product_id: 'archived', purchase_unit_id: 'archived-kg', product_name: 'Tomato', product_unit: 'kg', quantity: 2 },
+      { product_id: 'changed-unit', purchase_unit_id: 'changed-kg', product_name: 'Banana', product_unit: 'kg', quantity: 3 },
       { product_id: 'missing', product_name: 'Old product name', product_unit: 'kg', quantity: 1 },
     ],
   }
   const products = [
-    { id: 'available', unit: 'kg', is_available: true, is_archived: false },
-    { id: 'unavailable', unit: 'kg', is_available: false, is_archived: false },
-    { id: 'archived', unit: 'kg', is_available: true, is_archived: true },
-    { id: 'changed-unit', unit: 'piece', is_available: true, is_archived: false },
-    { id: 'substitute-name-match', name_en: 'Old product name', unit: 'kg', is_available: true, is_archived: false },
+    { id: 'available', is_available: true, is_archived: false, purchase_units: [{ id: 'available-kg', unit_name: 'kg', is_active: true }] },
+    { id: 'unavailable', is_available: false, is_archived: false, purchase_units: [{ id: 'unavailable-kg', unit_name: 'kg', is_active: true }] },
+    { id: 'archived', is_available: true, is_archived: true, purchase_units: [{ id: 'archived-kg', unit_name: 'kg', is_active: true }] },
+    { id: 'changed-unit', is_available: true, is_archived: false, purchase_units: [{ id: 'changed-crate', unit_name: 'crate', is_active: true }] },
+    { id: 'substitute-name-match', name_en: 'Old product name', is_available: true, is_archived: false, purchase_units: [{ id: 'substitute-kg', unit_name: 'kg', is_active: true }] },
   ]
 
   assert.deepEqual(preparePreviousOrderCart(order, products), {
-    cart: { available: 14 },
+    cart: { available: { purchase_unit_id: 'available-kg', quantity: 14 } },
     skipped: ['Onion', 'Tomato', 'Banana', 'Old product name'],
   })
 })
@@ -92,13 +92,13 @@ test('each My Orders card repeats its own saved product IDs and quantities', () 
     items: [{ product_id: 'product-b', product_name: 'Onion', product_unit: 'kg', quantity: 9 }],
   }
   const catalogue = [
-    { id: 'product-a', unit: 'kg', is_available: true, is_archived: false },
-    { id: 'product-b', unit: 'kg', is_available: true, is_archived: false },
+    { id: 'product-a', is_available: true, is_archived: false, purchase_units: [{ id: 'product-a-kg', unit_name: 'kg', is_active: true }] },
+    { id: 'product-b', is_available: true, is_archived: false, purchase_units: [{ id: 'product-b-kg', unit_name: 'kg', is_active: true }] },
   ]
   const orderLoader = repeatHandler.match(/if \(selectedOrderId\) \{([\s\S]*?)\n      \} else/)?.[1] || ''
 
-  assert.deepEqual(preparePreviousOrderCart(orderA, catalogue).cart, { 'product-a': 4 })
-  assert.deepEqual(preparePreviousOrderCart(orderB, catalogue).cart, { 'product-b': 9 })
+  assert.deepEqual(preparePreviousOrderCart(orderA, catalogue).cart, { 'product-a': { purchase_unit_id: 'product-a-kg', quantity: 4 } })
+  assert.deepEqual(preparePreviousOrderCart(orderB, catalogue).cart, { 'product-b': { purchase_unit_id: 'product-b-kg', quantity: 9 } })
   assert.match(orderLoader, /getBuyerOrder\(selectedOrderId\)/)
   assert.match(orderLoader, /selectedOrder\.order\.id !== selectedOrderId/)
   assert.match(ordersService, /\.eq\('id', orderId\)\s*\.maybeSingle\(\)/)

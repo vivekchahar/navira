@@ -1,8 +1,4 @@
-import { isValidKgQuantity } from './kgQuantity.js'
-
-function isKilogramUnit(unit) {
-  return ['kg', 'kilogram', 'kilograms'].includes(String(unit || '').trim().toLowerCase())
-}
+import { getActivePurchaseUnits, isValidPurchaseUnitQuantity } from './purchaseUnits.js'
 
 export function findMostRecentOrderWithItems(orders) {
   return orders.find((order) => order.items?.length > 0) || null
@@ -10,7 +6,7 @@ export function findMostRecentOrderWithItems(orders) {
 
 export function preparePreviousOrderCart(order, products) {
   const productsById = new Map(products.map((product) => [product.id, product]))
-  const quantitiesByProductId = new Map()
+  const cartByProductId = new Map()
   const skippedProductIds = new Set()
   const skipped = []
 
@@ -18,18 +14,22 @@ export function preparePreviousOrderCart(order, products) {
     const product = productsById.get(item.product_id)
     const productName = item.product_name || product?.name_en || 'Unknown product'
     const quantity = Number(item.quantity)
+    const purchaseUnit = getActivePurchaseUnits(product).find((unit) => (
+      item.purchase_unit_id
+        ? unit.id === item.purchase_unit_id
+        : String(unit.unit_name).trim().toLowerCase() === String(item.product_unit || '').trim().toLowerCase()
+    ))
 
     if (
       !product
       || product.is_archived !== false
       || product.is_available !== true
-      || !isKilogramUnit(product.unit)
-      || !isKilogramUnit(item.product_unit)
-      || !isValidKgQuantity(quantity)
+      || !purchaseUnit
+      || !isValidPurchaseUnitQuantity(quantity, purchaseUnit.unit_name)
     ) {
       if (product) {
         skippedProductIds.add(product.id)
-        quantitiesByProductId.delete(product.id)
+        cartByProductId.delete(product.id)
       }
       skipped.push(productName)
       continue
@@ -37,16 +37,23 @@ export function preparePreviousOrderCart(order, products) {
 
     if (skippedProductIds.has(product.id)) continue
 
-    const combinedQuantity = (quantitiesByProductId.get(product.id) || 0) + quantity
-    if (!isValidKgQuantity(combinedQuantity)) {
+    const previousCartItem = cartByProductId.get(product.id)
+    if (previousCartItem && previousCartItem.purchase_unit_id !== purchaseUnit.id) {
       skippedProductIds.add(product.id)
-      quantitiesByProductId.delete(product.id)
+      cartByProductId.delete(product.id)
+      skipped.push(productName)
+      continue
+    }
+    const combinedQuantity = (previousCartItem?.quantity || 0) + quantity
+    if (!isValidPurchaseUnitQuantity(combinedQuantity, purchaseUnit.unit_name)) {
+      skippedProductIds.add(product.id)
+      cartByProductId.delete(product.id)
       skipped.push(productName)
       continue
     }
 
-    quantitiesByProductId.set(product.id, combinedQuantity)
+    cartByProductId.set(product.id, { purchase_unit_id: purchaseUnit.id, quantity: combinedQuantity })
   }
 
-  return { cart: Object.fromEntries(quantitiesByProductId), skipped }
+  return { cart: Object.fromEntries(cartByProductId), skipped }
 }
