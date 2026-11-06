@@ -1,6 +1,7 @@
 
 import { supabase } from '../lib/supabaseClient'
 import { isMissingPurchaseUnitSchema, validatePurchaseUnitDrafts, withLegacyPurchaseUnits } from './purchaseUnits.js'
+import { attachPurchaseUnitsToVariants, validateProductVariantDrafts } from './productVarieties.js'
 
 const MAX_PRODUCT_IMAGE_SIZE = 5 * 1024 * 1024
 const productImageExtensions = {
@@ -8,8 +9,10 @@ const productImageExtensions = {
   'image/png': 'png',
   'image/webp': 'webp',
 }
-const productColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at, purchase_units:product_purchase_units(id, product_id, unit_name, price, is_active, sort_order, created_at, updated_at)'
-const buyerProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, purchase_units:product_purchase_units(id, product_id, unit_name, price, is_active, sort_order)'
+const productColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at, purchase_units:product_purchase_units(id, product_id, variant_id, unit_name, price, is_active, sort_order, created_at, updated_at), variants:product_variants(id, product_id, name_en, name_hi, is_available, is_archived, sort_order, created_at, updated_at)'
+const buyerProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, purchase_units:product_purchase_units(id, product_id, variant_id, unit_name, price, is_active, sort_order), variants:product_variants(id, product_id, name_en, name_hi, is_available, is_archived, sort_order, created_at, updated_at)'
+const adminProductColumnsWithoutVariants = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at, purchase_units:product_purchase_units(id, product_id, unit_name, price, is_active, sort_order, created_at, updated_at)'
+const buyerProductColumnsWithoutVariants = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, purchase_units:product_purchase_units(id, product_id, unit_name, price, is_active, sort_order)'
 const legacyAdminProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived, created_at, updated_at'
 const legacyBuyerProductColumns = 'id, name_en, name_hi, category, unit, price, image_url, is_available, is_archived'
 
@@ -30,14 +33,27 @@ export async function getProducts() {
         .from('products')
         .select(buyerProductColumns)
         .eq('is_archived', false)
+        .eq('is_available', true)
         .order('name_en')
 
       if (error) {
+        if (isMissingProductVariantsSchema(error) || isMissingProductVariantIdColumn(error)) {
+          const withoutVariants = await supabase
+            .from('products')
+            .select(buyerProductColumnsWithoutVariants)
+            .eq('is_archived', false)
+            .eq('is_available', true)
+            .order('name_en')
+
+          if (!withoutVariants.error) return attachPurchaseUnitsToVariants(withoutVariants.data)
+          if (!isMissingPurchaseUnitSchema(withoutVariants.error)) throw withoutVariants.error
+        }
         if (isMissingPurchaseUnitSchema(error)) {
           const legacyResult = await supabase
             .from('products')
             .select(legacyBuyerProductColumns)
             .eq('is_archived', false)
+            .eq('is_available', true)
             .order('name_en')
 
           if (legacyResult.error) throw legacyResult.error
@@ -46,7 +62,7 @@ export async function getProducts() {
         throw error
       }
 
-      return withPurchaseUnitsInAdminOrder(data)
+      return attachPurchaseUnitsToVariants(data)
     })()
   }
 
@@ -66,6 +82,15 @@ export async function getAdminProducts() {
     .order('name_en')
 
   if (error) {
+    if (isMissingProductVariantsSchema(error) || isMissingProductVariantIdColumn(error)) {
+      const withoutVariants = await supabase
+        .from('products')
+        .select(adminProductColumnsWithoutVariants)
+        .order('name_en')
+
+      if (!withoutVariants.error) return attachPurchaseUnitsToVariants(withoutVariants.data)
+      if (!isMissingPurchaseUnitSchema(withoutVariants.error)) throw withoutVariants.error
+    }
     if (isMissingPurchaseUnitSchema(error)) {
       const legacyResult = await supabase
         .from('products')
@@ -78,7 +103,7 @@ export async function getAdminProducts() {
     throw error
   }
 
-  return withPurchaseUnitsInAdminOrder(data)
+  return attachPurchaseUnitsToVariants(data)
 }
 
 export async function findAdminProductByImagePath(imagePath) {
@@ -106,6 +131,20 @@ export async function findAdminProductByImagePath(imagePath) {
     .eq('image_url', imagePath)
     .limit(2)
   if (error) {
+    if (isMissingProductVariantsSchema(error) || isMissingProductVariantIdColumn(error)) {
+      const withoutVariants = await supabase
+        .from('products')
+        .select(adminProductColumnsWithoutVariants)
+        .eq('image_url', imagePath)
+        .limit(2)
+      if (!withoutVariants.error) {
+        if ((withoutVariants.data ?? []).length > 1) {
+          throw new Error('The image path is referenced by multiple products and needs administrator review.')
+        }
+        return withoutVariants.data?.[0] ?? null
+      }
+      if (!isMissingPurchaseUnitSchema(withoutVariants.error)) throw withoutVariants.error
+    }
     if (isMissingPurchaseUnitSchema(error)) {
       const legacyResult = await supabase
         .from('products')
@@ -149,6 +188,11 @@ export async function uploadProductImage(file) {
     })
 
   if (error) {
+    try {
+      await removeUploadedProductImage(objectPath)
+    } catch (cleanupError) {
+      throw new Error(`${error.message || 'Product image upload failed.'} Image cleanup also failed: ${cleanupError?.message || 'Unknown cleanup error.'}`)
+    }
     throw error
   }
 
@@ -160,6 +204,16 @@ export async function removeUploadedProductImage(objectPath) {
 
   if (typeof objectPath !== 'string' || !objectPath.startsWith('products/')) {
     throw new Error('A product image path is required for cleanup.')
+  }
+
+  const { data: referencedProducts, error: referenceError } = await supabase
+    .from('products')
+    .select('id')
+    .eq('image_url', objectPath)
+    .limit(1)
+  if (referenceError) throw referenceError
+  if ((referencedProducts || []).length > 0) {
+    throw new Error('The product image is still referenced by a product and cannot be removed.')
   }
 
   const { error } = await supabase.storage
@@ -204,24 +258,177 @@ export async function createAdminProduct({ nameEn, nameHi, category, units, imag
   const createdProduct = Array.isArray(data) ? data[0] : data
   if (!createdProduct?.id) return createdProduct
 
-  const { data: savedProduct, error: savedProductError } = await supabase
+  return getAdminProductById(createdProduct.id)
+}
+
+export async function createAdminProductWithVariants({
+  nameEn,
+  nameHi,
+  category,
+  variants,
+  imagePath,
+  isAvailable,
+  requestId,
+}) {
+  requireSupabase()
+
+  const normalizedNameEn = String(nameEn || '').trim()
+  const normalizedNameHi = String(nameHi || '').trim()
+  const normalizedCategory = String(category || '').trim()
+  if (!normalizedNameEn || !normalizedNameHi || !normalizedCategory) {
+    throw new Error('English name, Hindi name, and category are required.')
+  }
+  if (typeof isAvailable !== 'boolean') {
+    throw new Error('Product availability must be true or false.')
+  }
+  if (imagePath != null && (typeof imagePath !== 'string' || !imagePath.startsWith('products/'))) {
+    throw new Error('The product image path is invalid.')
+  }
+  if (!isUuid(requestId)) {
+    throw new Error('A product creation request ID is required.')
+  }
+
+  const validatedVariants = validateProductVariantList(variants, false)
+  const { data, error } = await supabase.rpc('admin_create_product_with_variants', {
+    p_name_en: normalizedNameEn,
+    p_name_hi: normalizedNameHi,
+    p_category: normalizedCategory,
+    p_variants: validatedVariants,
+    p_image_url: imagePath || null,
+    p_is_available: isAvailable,
+    p_request_id: requestId,
+  })
+
+  if (error) throw error
+
+  const createdProduct = Array.isArray(data) ? data[0] : data
+  if (!createdProduct?.id) return createdProduct
+  return getAdminProductById(createdProduct.id)
+}
+
+export async function createAdminProductVariant(productId, variant) {
+  requireSupabase()
+  if (!isUuid(productId)) {
+    throw new Error('A product ID is required to create a variety.')
+  }
+
+  const [validatedVariant] = validateProductVariantList([variant], false)
+  const { data, error } = await supabase.rpc('admin_create_product_variant', {
+    p_product_id: productId,
+    p_name_en: validatedVariant.name_en,
+    p_name_hi: validatedVariant.name_hi,
+    p_is_available: validatedVariant.is_available,
+    p_sort_order: validatedVariant.sort_order,
+    p_units: validatedVariant.purchase_units,
+  })
+  if (error) throw error
+
+  const createdVariant = Array.isArray(data) ? data[0] : data
+  if (!createdVariant?.id) throw new Error('The create-variety RPC returned no variety row.')
+  const savedProduct = await getAdminProductById(productId)
+  const savedVariant = getProductVariants(savedProduct).find((variant) => variant.id === createdVariant.id)
+  if (!savedVariant) throw new Error('The created variety could not be reloaded.')
+  return savedVariant
+}
+
+export async function convertAdminSimpleProductToFirstVariant(productId, variant) {
+  requireSupabase()
+  if (!isUuid(productId)) {
+    throw new Error('A product ID is required to convert to a variety.')
+  }
+
+  const [validatedVariant] = validateProductVariantList([variant], true)
+  const { data, error } = await supabase.rpc('admin_convert_simple_product_to_first_variant', {
+    p_product_id: productId,
+    p_name_en: validatedVariant.name_en,
+    p_name_hi: validatedVariant.name_hi,
+    p_is_available: validatedVariant.is_available,
+    p_sort_order: validatedVariant.sort_order,
+    p_units: validatedVariant.purchase_units,
+  })
+  if (error) throw error
+
+  const createdVariant = Array.isArray(data) ? data[0] : data
+  if (!createdVariant?.id) throw new Error('The simple-product conversion RPC returned no variety row.')
+  const savedProduct = await getAdminProductById(productId)
+  const savedVariant = getProductVariants(savedProduct).find((candidate) => candidate.id === createdVariant.id)
+  if (!savedVariant) throw new Error('The converted variety could not be reloaded.')
+  return savedVariant
+}
+
+export async function updateAdminProductVariant(variant) {
+  requireSupabase()
+  if (!isUuid(variant?.id)) {
+    throw new Error('A variety ID is required to update a variety.')
+  }
+
+  const [validatedVariant] = validateProductVariantList([variant], true)
+  const { data, error } = await supabase.rpc('admin_update_product_variant', {
+    p_variant_id: variant.id,
+    p_name_en: validatedVariant.name_en,
+    p_name_hi: validatedVariant.name_hi,
+    p_is_available: validatedVariant.is_available,
+    p_is_archived: Boolean(variant.is_archived),
+    p_sort_order: validatedVariant.sort_order,
+    p_units: validatedVariant.purchase_units,
+  })
+  if (error) throw error
+
+  const updatedVariant = Array.isArray(data) ? data[0] : data
+  if (!updatedVariant?.id) throw new Error('The update-variety RPC returned no variety row.')
+  const savedProduct = await getAdminProductById(updatedVariant.product_id)
+  const savedVariant = getProductVariants(savedProduct).find((variant) => variant.id === updatedVariant.id)
+  if (!savedVariant) throw new Error('The updated variety could not be reloaded.')
+  return savedVariant
+}
+
+export async function archiveAdminProductVariant(variantId) {
+  return updateAdminProductVariantArchiveState('admin_archive_product_variant', variantId)
+}
+
+export async function restoreAdminProductVariant(variantId) {
+  return updateAdminProductVariantArchiveState('admin_restore_product_variant', variantId)
+}
+
+async function updateAdminProductVariantArchiveState(rpcName, variantId) {
+  requireSupabase()
+  if (!isUuid(variantId)) {
+    throw new Error('A variety ID is required to change its archive status.')
+  }
+  const { data, error } = await supabase.rpc(rpcName, { p_variant_id: variantId })
+  if (error) throw error
+  const savedVariant = Array.isArray(data) ? data[0] : data
+  if (!savedVariant?.id) throw new Error('The variety archive RPC returned no variety row.')
+  return savedVariant
+}
+
+async function getAdminProductById(productId) {
+  let result = await supabase
     .from('products')
     .select(productColumns)
-    .eq('id', createdProduct.id)
+    .eq('id', productId)
     .single()
-  if (savedProductError) {
-    if (isMissingPurchaseUnitSchema(savedProductError)) {
-      const { data: legacyProduct, error: legacyProductError } = await supabase
-        .from('products')
-        .select(legacyAdminProductColumns)
-        .eq('id', createdProduct.id)
-        .single()
-      if (legacyProductError) throw legacyProductError
-      return withLegacyPurchaseUnits([legacyProduct])[0]
-    }
-    throw savedProductError
+
+  if (result.error && (isMissingProductVariantsSchema(result.error) || isMissingProductVariantIdColumn(result.error))) {
+    result = await supabase
+      .from('products')
+      .select(adminProductColumnsWithoutVariants)
+      .eq('id', productId)
+      .single()
   }
-  return withPurchaseUnitsInAdminOrder([savedProduct])[0]
+
+  if (result.error && isMissingPurchaseUnitSchema(result.error)) {
+    result = await supabase
+      .from('products')
+      .select(legacyAdminProductColumns)
+      .eq('id', productId)
+      .single()
+    if (result.error) throw result.error
+    return withLegacyPurchaseUnits([result.data])[0]
+  }
+
+  if (result.error) throw result.error
+  return attachPurchaseUnitsToVariants([result.data])[0]
 }
 
 export async function updateAdminProductAvailability(productId, isAvailable) {
@@ -244,6 +451,45 @@ export async function updateAdminProductAvailability(productId, isAvailable) {
   }
 
   return data
+}
+
+export async function updateAdminProductDetails({
+  productId,
+  nameEn,
+  nameHi,
+  category,
+  imagePath,
+  isAvailable,
+}) {
+  requireSupabase()
+  if (!isUuid(productId)) throw new Error('A product ID is required to update product details.')
+
+  const normalizedNameEn = String(nameEn || '').trim()
+  const normalizedNameHi = String(nameHi || '').trim()
+  const normalizedCategory = String(category || '').trim()
+  if (!normalizedNameEn || !normalizedNameHi || !normalizedCategory) {
+    throw new Error('English name, Hindi name, and category are required.')
+  }
+  if (typeof isAvailable !== 'boolean') throw new Error('Product availability must be true or false.')
+  if (imagePath != null && (typeof imagePath !== 'string' || !imagePath.startsWith('products/'))) {
+    throw new Error('The product image path is invalid.')
+  }
+
+  const { data, error } = await supabase.rpc('admin_update_product_details', {
+    p_product_id: productId,
+    p_name_en: normalizedNameEn,
+    p_name_hi: normalizedNameHi,
+    p_category: normalizedCategory,
+    p_image_url: imagePath || null,
+    p_is_available: isAvailable,
+  })
+  if (error) throw error
+
+  const updatedProduct = Array.isArray(data) ? data[0] : data
+  if (!updatedProduct?.id || updatedProduct.id !== productId) {
+    throw new Error('The product update RPC returned an invalid product row.')
+  }
+  return updatedProduct
 }
 
 export async function saveAdminProductUnits(productId, units) {
@@ -303,12 +549,70 @@ function validateUnits(units, includeIds = false) {
     : unit)
 }
 
-function withPurchaseUnitsInAdminOrder(products) {
-  return (products ?? []).map((product) => ({
-    ...product,
-    purchase_units: [...(product.purchase_units || [])].sort((left, right) => (
-      Number(left.sort_order) - Number(right.sort_order)
+function isUuid(value) {
+  return typeof value === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
+
+function validateProductVariantList(variants, includeOptionIds) {
+  const validation = validateProductVariantDrafts(variants)
+  if (validation.error) throw new Error(validation.error)
+  if (validation.value.length === 0) throw new Error('At least one variety is required.')
+
+  return validation.value.map((variant) => {
+    const unitsValidation = validatePurchaseUnitDrafts(variant.purchase_units)
+    if (unitsValidation.error) throw new Error(unitsValidation.error)
+    const purchaseUnits = unitsValidation.value.map(({ option_id, ...unit }) => (
+      includeOptionIds ? { ...unit, option_id } : unit
+    ))
+    return {
+      name_en: variant.name_en,
+      name_hi: variant.name_hi,
+      is_available: variant.is_available,
+      is_archived: variant.is_archived,
+      sort_order: variant.sort_order,
+      purchase_units: purchaseUnits,
+    }
+  })
+}
+
+function isMissingProductVariantsSchema(error) {
+  const message = String(error?.message || '')
+  return ['42P01', 'PGRST200', 'PGRST205'].includes(error?.code)
+    && /product_variants|relationship[\s\S]*variants/i.test(message)
+}
+
+function isMissingProductVariantIdColumn(error) {
+  const message = String(error?.message || '')
+  return ['42703', 'PGRST204'].includes(error?.code)
+    && /variant_id[\s\S]*product_purchase_units|product_purchase_units[\s\S]*variant_id/i.test(message)
+}
+
+export function getProductVariants(product) {
+  return (product?.variants || []).filter(Boolean).sort((left, right) => (
+    Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)
+    || String(left.name_en || '').localeCompare(String(right.name_en || ''))
+  ))
+}
+
+export function getProductVariant(product, variantId) {
+  return getProductVariants(product).find((variant) => variant.id === variantId) || null
+}
+
+export function getVariantPurchaseUnits(product, variantId) {
+  const variant = getProductVariant(product, variantId)
+  if (variant && Array.isArray(variant.purchase_units)) {
+    return [...variant.purchase_units].sort((left, right) => (
+      Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)
       || String(left.unit_name).localeCompare(String(right.unit_name))
-    )),
-  }))
+    ))
+  }
+
+  return [...(product?.purchase_units || [])].filter((unit) => {
+    if (variantId == null) return unit.variant_id == null
+    return unit.variant_id === variantId
+  }).sort((left, right) => (
+    Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)
+    || String(left.unit_name).localeCompare(String(right.unit_name))
+  ))
 }

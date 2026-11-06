@@ -1,11 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from './lib/supabaseClient'
-import { archiveProductListing, createAdminProduct, findAdminProductByImagePath, getAdminProducts, getProducts, restoreProductListing, saveAdminProductUnits, updateAdminProductAvailability, uploadProductImage } from './services/products'
-import { saveProductUnitsAndAvailability } from './services/adminProductSave.js'
+import { archiveAdminProductVariant, archiveProductListing, convertAdminSimpleProductToFirstVariant, createAdminProduct, createAdminProductVariant, createAdminProductWithVariants, findAdminProductByImagePath, getAdminProducts, getProducts, removeUploadedProductImage, restoreAdminProductVariant, restoreProductListing, saveAdminProductUnits, updateAdminProductAvailability, updateAdminProductDetails, updateAdminProductVariant, uploadProductImage } from './services/products'
 import { createOrder, getBuyerOrder, getBuyerOrders, getMostRecentBuyerOrderWithItems } from './services/orders'
 import { preparePreviousOrderCart } from './services/repeatOrder'
 import { clearCheckoutAttempt, createCheckoutSignature, finalizeCheckoutSuccess, prepareCheckoutAttempt, runWithCheckoutSubmissionLock } from './services/checkoutAttempt'
-import { getActivePurchaseUnits, getPurchaseUnit, isKilogramUnit, isValidPurchaseUnitQuantity } from './services/purchaseUnits.js'
+import { isKilogramUnit, isValidPurchaseUnitQuantity, validatePurchaseUnitDrafts } from './services/purchaseUnits.js'
+import {
+  demoVarietyProducts,
+  appendProductVariantDraft,
+  createProductVariantDraft,
+  getBuyerPurchaseUnits,
+  getBuyerVisibleVariants,
+  getProductVariants,
+  isBuyerProductVisible,
+  makeCartLineKey,
+  mergeUpdatedProductDetails,
+  moveProductVariantDraft,
+  parseCartLine,
+  removeProductVariantDraft,
+  saveAdminProductVariant,
+  updateProductVariantDraft,
+  validateProductVariantDrafts,
+} from './services/productVarieties.js'
 import { normalizeIndianPhone } from './services/phoneAuth'
 import { logSessionRestoreFailure } from './services/sessionRestoreDiagnostic'
 import { getAdminOrderDetails, getAdminOrderItems, getAdminOrders, updateAdminOrderStatus } from './services/adminOrders'
@@ -92,11 +108,13 @@ function App() {
   const [language, setLanguage] = useState(() => localStorage.getItem('navira-language') || 'en')
   const [route, setRoute] = useState(getRoute)
   const [products, setProducts] = useState([])
+  const [varietyDemoMode, setVarietyDemoMode] = useState(false)
   const [productsLoading, setProductsLoading] = useState(true)
   const [productsError, setProductsError] = useState(null)
   const productRequestId = useRef(0)
   const [cart, setCart] = useState({})
   const [selectedPurchaseUnits, setSelectedPurchaseUnits] = useState({})
+  const [selectedVariants, setSelectedVariants] = useState({})
   const [repeatOrderStatus, setRepeatOrderStatus] = useState({ phase: 'idle', orderId: null, skipped: [] })
   const repeatOrderLock = useRef(false)
   const [category, setCategory] = useState('सब देखें')
@@ -357,52 +375,108 @@ function App() {
     localStorage.setItem('navira-language', next)
   }
 
-  const cartItems = useMemo(() => products.filter((product) => cart[product.id]), [products, cart])
+  const catalogProducts = varietyDemoMode ? demoVarietyProducts : products
+  const catalogProductsById = useMemo(
+    () => new Map(catalogProducts.map((product) => [product.id, product])),
+    [catalogProducts],
+  )
+  const cartItems = useMemo(() => Object.entries(cart).flatMap(([cartKey, cartItem]) => {
+    const { productId, variantId } = parseCartLine(cartKey, cartItem)
+    const product = catalogProductsById.get(productId)
+    if (!product) return []
+    const variant = variantId ? getProductVariants(product).find((candidate) => candidate.id === variantId) || null : null
+    return [{ product, cartItem, cartKey, variantId, variant }]
+  }), [cart, catalogProductsById])
   const missingCartIds = useMemo(
-    () => Object.keys(cart).filter((productId) => !products.some((product) => product.id === productId)),
-    [cart, products],
+    () => Object.entries(cart)
+      .filter(([cartKey, cartItem]) => !catalogProductsById.has(parseCartLine(cartKey, cartItem).productId))
+      .map(([cartKey, cartItem]) => ({
+        cartKey,
+        cartItem,
+        productId: parseCartLine(cartKey, cartItem).productId,
+      })),
+    [cart, catalogProductsById],
   )
   const itemCount = Object.values(cart).filter((item) => item?.quantity > 0).length
-  const subtotal = cartItems
-    .filter((product) => product.is_available)
-    .reduce((sum, product) => {
-      const selectedUnit = getPurchaseUnit(product, cart[product.id]?.purchase_unit_id)
-      return selectedUnit ? sum + Number(selectedUnit.price) * cart[product.id].quantity : sum
-    }, 0)
+  const subtotal = cartItems.reduce((sum, { product, cartItem, variantId }) => {
+    const purchaseUnit = getBuyerPurchaseUnits(product, variantId)
+      .find((unit) => unit.id === cartItem.purchase_unit_id)
+    return purchaseUnit && isBuyerProductVisible(product)
+      ? sum + Number(purchaseUnit.price) * cartItem.quantity
+      : sum
+  }, 0)
   const deliveryCharge = null
   const handlingCharge = null
   const total = null
 
-  const getSelectedPurchaseUnitId = (product) => selectedPurchaseUnits[product.id]
-    || cart[product.id]?.purchase_unit_id
-    || getActivePurchaseUnits(product)[0]?.id
-    || ''
+  const getSelectedVariantId = (product) => {
+    const variants = getBuyerVisibleVariants(product)
+    return variants.some((variant) => variant.id === selectedVariants[product.id])
+      ? selectedVariants[product.id]
+      : variants[0]?.id || ''
+  }
 
-  const choosePurchaseUnit = (product, purchaseUnitId) => {
-    setSelectedPurchaseUnits((current) => ({ ...current, [product.id]: purchaseUnitId }))
+  const getSelectedPurchaseUnitId = (product, variantId = null) => {
+    const key = variantId ? `${product.id}:${variantId}` : product.id
+    const cartLine = Object.entries(cart).find(([cartKey, cartItem]) => {
+      const parsed = parseCartLine(cartKey, cartItem)
+      return parsed.productId === product.id
+        && parsed.variantId === variantId
+        && (!selectedPurchaseUnits[key] || parsed.purchaseUnitId === selectedPurchaseUnits[key])
+    })?.[1]
+
+    const units = getBuyerPurchaseUnits(product, variantId)
+    const selectedId = selectedPurchaseUnits[key] || cartLine?.purchase_unit_id
+    return units.find((unit) => unit.id === selectedId)?.id || units[0]?.id || ''
+  }
+
+  const choosePurchaseUnit = (product, purchaseUnitId, variantId = null) => {
+    const key = variantId ? `${product.id}:${variantId}` : product.id
+    setSelectedPurchaseUnits((current) => ({ ...current, [key]: purchaseUnitId }))
+    if (!variantId) {
+      setCart((current) => current[product.id]
+        ? { ...current, [product.id]: { ...current[product.id], purchase_unit_id: purchaseUnitId } }
+        : current)
+    }
+    setOrderSubmitted(null)
+  }
+
+  const updateQuantity = (product, quantity, purchaseUnitId = getSelectedPurchaseUnitId(product), variantId = null) => {
+    const nextQuantity = Number(quantity)
+    const purchaseUnit = getBuyerPurchaseUnits(product, variantId).find((unit) => unit.id === purchaseUnitId)
+    if (!Number.isFinite(nextQuantity) || nextQuantity < 0 || (nextQuantity !== 0 && (!purchaseUnit || !isValidPurchaseUnitQuantity(nextQuantity, purchaseUnit.unit_name)))) return
+    if (nextQuantity > 0) {
+      const key = variantId ? `${product.id}:${variantId}` : product.id
+      setSelectedPurchaseUnits((selected) => ({ ...selected, [key]: purchaseUnitId }))
+    }
+
     setCart((current) => {
-      if (!current[product.id]) return current
-      return { ...current, [product.id]: { ...current[product.id], purchase_unit_id: purchaseUnitId } }
+      const cartKey = makeCartLineKey(product.id, variantId, purchaseUnitId)
+      if (nextQuantity === 0) {
+        const next = { ...current }
+        delete next[cartKey]
+        if (variantId) delete next[makeCartLineKey(product.id, variantId)]
+        return next
+      }
+      return {
+        ...current,
+        [cartKey]: {
+          product_id: product.id,
+          variant_id: variantId || null,
+          purchase_unit_id: purchaseUnitId,
+          quantity: nextQuantity,
+        },
+      }
     })
     setOrderSubmitted(null)
   }
 
-  const updateQuantity = (product, quantity, purchaseUnitId = getSelectedPurchaseUnitId(product)) => {
-    const nextQuantity = Number(quantity)
-    const purchaseUnit = getPurchaseUnit(product, purchaseUnitId)
-    if (!Number.isFinite(nextQuantity) || nextQuantity < 0 || (nextQuantity !== 0 && (!purchaseUnit || !isValidPurchaseUnitQuantity(nextQuantity, purchaseUnit.unit_name)))) return
-    if (nextQuantity > 0) {
-      setSelectedPurchaseUnits((selected) => ({ ...selected, [product.id]: purchaseUnitId }))
-    }
-
-    setCart((current) => {
-      if (nextQuantity === 0) {
-        const next = { ...current }
-        delete next[product.id]
-        return next
-      }
-      return { ...current, [product.id]: { purchase_unit_id: purchaseUnitId, quantity: nextQuantity } }
-    })
+  const toggleVarietyDemoMode = () => {
+    if (!import.meta.env.DEV) return
+    setCart({})
+    setSelectedPurchaseUnits({})
+    setSelectedVariants({})
+    setVarietyDemoMode((current) => !current)
     setOrderSubmitted(null)
   }
 
@@ -549,10 +623,10 @@ function App() {
     <div className={`site-frame${portalRoute === 'admin' ? ' admin-site-frame' : ''}${showBuyerNavigation ? ' has-bottom-navigation' : ''}`}>
       {portalRoute !== 'admin' && <Header language={language} changeLanguage={changeLanguage} route={portalRoute} t={t} session={session} verifiedAdminUserId={verifiedAdminUserId} signOut={signOut} search={search} setSearch={setSearch} navigate={navigate} />}
       <main>
-        {portalRoute === 'home' && <Home t={t} language={language} products={products} productsLoading={productsLoading} productsError={productsError} retryProducts={loadProducts} navigate={navigate} repeatPreviousOrder={repeatPreviousOrder} repeatOrderStatus={repeatOrderStatus} session={session} category={category} setCategory={setCategory} search={search} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} choosePurchaseUnit={choosePurchaseUnit} />}
-      {portalRoute === 'shop' && <Shop t={t} language={language} products={products} productsLoading={productsLoading} productsError={productsError} retryProducts={loadProducts} category={category} setCategory={setCategory} search={search} setSearch={setSearch} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} choosePurchaseUnit={choosePurchaseUnit} />}
-      {portalRoute === 'cart' && <Cart t={t} language={language} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} navigate={navigate} repeatOrderStatus={repeatOrderStatus} />}
-      {portalRoute === 'checkout' && <Checkout t={t} language={language} session={session} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} orderSubmitted={orderSubmitted} setOrderSubmitted={setOrderSubmitted} setCart={setCart} refreshProducts={refreshProducts} navigate={navigate} />}
+        {portalRoute === 'home' && <Home t={t} language={language} products={catalogProducts} productsLoading={productsLoading && !varietyDemoMode} productsError={productsError} retryProducts={loadProducts} navigate={navigate} repeatPreviousOrder={repeatPreviousOrder} repeatOrderStatus={repeatOrderStatus} session={session} category={category} setCategory={setCategory} search={search} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} getSelectedVariantId={getSelectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={(product, variantId) => setSelectedVariants((current) => ({ ...current, [product.id]: variantId }))} varietyDemoMode={varietyDemoMode} />}
+      {portalRoute === 'shop' && <Shop t={t} language={language} products={catalogProducts} productsLoading={productsLoading && !varietyDemoMode} productsError={varietyDemoMode ? null : productsError} retryProducts={loadProducts} category={category} setCategory={setCategory} search={search} setSearch={setSearch} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} getSelectedVariantId={getSelectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={(product, variantId) => setSelectedVariants((current) => ({ ...current, [product.id]: variantId }))} varietyDemoMode={varietyDemoMode} onToggleVarietyDemo={toggleVarietyDemoMode} />}
+      {portalRoute === 'cart' && <Cart t={t} language={language} cartItems={cartItems} missingCartIds={missingCartIds} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} navigate={navigate} repeatOrderStatus={repeatOrderStatus} varietyDemoMode={varietyDemoMode} />}
+      {portalRoute === 'checkout' && <Checkout t={t} language={language} session={session} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} orderSubmitted={orderSubmitted} setOrderSubmitted={setOrderSubmitted} setCart={setCart} refreshProducts={refreshProducts} navigate={navigate} varietyDemoMode={varietyDemoMode} />}
         {portalRoute === 'addresses' && <AddressBook t={t} session={session} navigate={navigate} />}
         {portalRoute === 'request-product' && <ProductRequestForm t={t} session={session} navigate={navigate} />}
         {portalRoute === 'my-product-requests' && <MyProductRequests t={t} language={language} session={session} navigate={navigate} />}
@@ -1004,7 +1078,7 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
   )
 }
 
-function Home({ t, language, products, productsLoading, productsError, retryProducts, navigate, repeatPreviousOrder, repeatOrderStatus, session, category, setCategory, search, cart, updateQuantity, getSelectedPurchaseUnitId, choosePurchaseUnit }) {
+function Home({ t, language, products, productsLoading, productsError, retryProducts, navigate, repeatPreviousOrder, repeatOrderStatus, session, category, setCategory, search, cart, updateQuantity, getSelectedPurchaseUnitId, getSelectedVariantId, choosePurchaseUnit, chooseVariant, varietyDemoMode }) {
   const categories = [
     { value: 'सब देखें', key: 'categoryAll', icon: true },
     { value: 'सब्ज़ियाँ', key: 'categoryVegetables', image: '/images/vegetable.jpeg' },
@@ -1018,7 +1092,8 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
     navigate('shop')
   }
   const visibleProducts = products.filter((product) =>
-    matchesCategory(product.category, category, product)
+    isBuyerProductVisible(product)
+    && matchesCategory(product.category, category, product)
     && `${product.name_hi || ''} ${product.name_en || ''}`.toLowerCase().includes(search.toLowerCase()),
   )
   return <>
@@ -1034,6 +1109,7 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
         <img className="hero-produce-image" src="/images/hero-produce-cutout.png" alt={language === 'hi' ? 'ताज़ी सब्ज़ियों और फलों से भरी लकड़ी की पेटी' : 'A wooden crate filled with fresh vegetables and fruit'} />
       </div>
     </section>
+    {varietyDemoMode && <div className="content-width"><p className="demo-mode-banner" role="status">{t.varietyDemoWarning}</p></div>}
     <section className="category-section" id="categories" aria-label={t.categories}>
       <div className="content-width">
         <div className="category-scroll">
@@ -1074,7 +1150,7 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
           : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div>
             : !visibleProducts.length ? <p className="catalogue-state">{products.length ? t.noMatchingProducts : t.noProducts}</p>
               : <div className="home-product-list">{visibleProducts.slice(0, 8).map((product) => (
-                <HomeProductCard key={product.id} product={product} language={language} t={t} cartItem={cart[product.id]} selectedUnitId={getSelectedPurchaseUnitId(product)} choosePurchaseUnit={choosePurchaseUnit} updateQuantity={updateQuantity} />
+                <HomeProductCard key={product.id} product={product} language={language} t={t} cart={cart} selectedUnitId={getSelectedPurchaseUnitId(product)} selectedVariantId={getSelectedVariantId(product)} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} />
               ))}</div>}
         {session && <button className="home-repeat-action" type="button" onClick={repeatPreviousOrder} disabled={repeatOrderStatus.phase === 'loading'}>{repeatOrderStatus.phase === 'loading' ? t.repeatOrderLoading : repeatOrderStatus.phase === 'error' ? t.retry : t.repeat}</button>}
         <RepeatOrderFeedback t={t} result={repeatOrderStatus} />
@@ -1083,26 +1159,15 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
   </>
 }
 
-function HomeProductCard({ product, language, t, cartItem, selectedUnitId, choosePurchaseUnit, updateQuantity }) {
-  const purchaseUnits = getActivePurchaseUnits(product)
-  const selectedUnit = getPurchaseUnit(product, selectedUnitId)
-  const available = product.is_available && purchaseUnits.length > 0 && selectedUnit
+function HomeProductCard({ product, language, t, cart, selectedUnitId, selectedVariantId, choosePurchaseUnit, chooseVariant, updateQuantity }) {
   const name = getProductName(product, language)
-  const unavailableNotice = !product.is_available || !purchaseUnits.length ? t.currentlyUnavailable : ''
-  return <article className={`home-product-card${available ? '' : ' unavailable-product'}`}>
+  return <article className="home-product-card">
     <ProductImage product={product} imageClassName="home-product-image" placeholderClassName="home-product-image" language={language} />
     <div className="home-product-details">
       <div className="home-product-title"><h3>{name}</h3><span className="minimum-order">{t.minimumNotSpecified}</span></div>
       <p className="home-product-meta">{t.productDetailsNotListed}</p>
-      <span className={`availability${available ? '' : ' unavailable'}`}>
-        {available && <svg className="availability-truck" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h11v11H3zM14 10h4l3 3v4h-7z" /><circle cx="7.5" cy="18" r="1.5" /><circle cx="17.5" cy="18" r="1.5" /></svg>}
-        {available ? t.available : t.unavailable}
-      </span>
-      {available ? <>
-        <PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} choosePurchaseUnit={choosePurchaseUnit} />
-        <QuantityControl key={selectedUnit.id} product={product} purchaseUnit={selectedUnit} quantity={cartItem?.purchase_unit_id === selectedUnit.id ? cartItem.quantity : 0} updateQuantity={updateQuantity} t={t} language={language} />
-      </>
-        : <p className="product-unavailable-message">{unavailableNotice}</p>}
+      <span className="availability"><svg className="availability-truck" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h11v11H3zM14 10h4l3 3v4h-7z" /><circle cx="7.5" cy="18" r="1.5" /><circle cx="17.5" cy="18" r="1.5" /></svg>{t.available}</span>
+      <ProductPurchaseOptions product={product} language={language} t={t} cart={cart} selectedUnitId={selectedUnitId} selectedVariantId={selectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} />
     </div>
   </article>
 }
@@ -1127,7 +1192,7 @@ function BuyerBottomNavigation({ route, t, itemCount }) {
   </nav>
 }
 
-function Shop({ t, language, products, productsLoading, productsError, retryProducts, category, setCategory, search, setSearch, cart, updateQuantity, getSelectedPurchaseUnitId, choosePurchaseUnit }) {
+function Shop({ t, language, products, productsLoading, productsError, retryProducts, category, setCategory, search, setSearch, cart, updateQuantity, getSelectedPurchaseUnitId, getSelectedVariantId, choosePurchaseUnit, chooseVariant, varietyDemoMode, onToggleVarietyDemo }) {
   const categories = [
     ['सब देखें', 'View all'],
     ['सब्ज़ियाँ', 'Vegetables'],
@@ -1138,30 +1203,72 @@ function Shop({ t, language, products, productsLoading, productsError, retryProd
     ['विदेशी', 'Exotics'],
     ['मौसमी', 'Seasonal'],
   ]
-  const filteredProducts = products.filter((product) => matchesCategory(product.category, category, product) && `${product.name_hi || ''} ${product.name_en || ''}`.toLowerCase().includes(search.toLowerCase()))
-  return <section className="page-section shop-page"><div className="content-width"><div className="page-heading"><div><p className="section-kicker">{t.shop}</p><h1>{language === 'hi' ? 'आज की कीमत और मात्रा' : 'Today’s prices and quantities'}</h1></div><a className="primary-button" href="#cart">{t.cart} ({Object.keys(cart).length})</a></div><p className="notice-line">{t.priceNote}</p><label className="search-label" htmlFor="product-search">{language === 'hi' ? 'सामान खोजें' : 'Search produce'}<input id="product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={language === 'hi' ? 'जैसे आलू या केला' : 'For example, potato or banana'} /></label><div className="category-tabs shop-tabs">{categories.map(([value, english]) => <button type="button" key={value} className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{language === 'en' ? english : value}</button>)}</div>{productsLoading ? <p className="catalogue-state">{t.loadingProducts}</p> : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div> : !filteredProducts.length ? <p className="catalogue-state">{products.length ? (language === 'hi' ? 'इस खोज या श्रेणी में कोई उत्पाद नहीं मिला।' : 'No products match this search or category.') : t.noProducts}</p> : <div className="shop-list">{filteredProducts.map((product) => <ProductRow key={product.id} product={product} cartItem={cart[product.id]} selectedUnitId={getSelectedPurchaseUnitId(product)} choosePurchaseUnit={choosePurchaseUnit} updateQuantity={updateQuantity} t={t} language={language} />)}</div>}</div></section>
+  const filteredProducts = products.filter((product) => isBuyerProductVisible(product) && matchesCategory(product.category, category, product) && `${product.name_hi || ''} ${product.name_en || ''}`.toLowerCase().includes(search.toLowerCase()))
+  return <section className="page-section shop-page"><div className="content-width"><div className="page-heading"><div><p className="section-kicker">{t.shop}</p><h1>{language === 'hi' ? 'आज की कीमत और मात्रा' : 'Today’s prices and quantities'}</h1></div><a className="primary-button" href="#cart">{t.cart} ({Object.keys(cart).length})</a></div>{import.meta.env.DEV && <div className="variety-demo-controls"><p className="notice-line">{varietyDemoMode ? t.varietyDemoWarning : t.varietyDemoPrompt}</p><button className="secondary-button" type="button" onClick={onToggleVarietyDemo}>{varietyDemoMode ? t.varietyDemoExit : t.varietyDemoStart}</button></div>}<p className="notice-line">{varietyDemoMode ? t.varietyDemoPriceNote : t.priceNote}</p><label className="search-label" htmlFor="product-search">{language === 'hi' ? 'सामान खोजें' : 'Search produce'}<input id="product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={language === 'hi' ? 'जैसे आलू या केला' : 'For example, potato or banana'} /></label><div className="category-tabs shop-tabs">{categories.map(([value, english]) => <button type="button" key={value} className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{language === 'en' ? english : value}</button>)}</div>{productsLoading ? <p className="catalogue-state">{t.loadingProducts}</p> : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div> : !filteredProducts.length ? <p className="catalogue-state">{products.length ? (language === 'hi' ? 'इस खोज या श्रेणी में कोई उत्पाद नहीं मिला।' : 'No products match this search or category.') : t.noProducts}</p> : <div className="shop-list">{filteredProducts.map((product) => <ProductRow key={product.id} product={product} cart={cart} selectedUnitId={getSelectedPurchaseUnitId(product)} selectedVariantId={getSelectedVariantId(product)} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} t={t} language={language} />)}</div>}</div></section>
 }
 
-function ProductRow({ product, cartItem, selectedUnitId, choosePurchaseUnit, updateQuantity, t, language }) {
+function ProductRow({ product, cart, selectedUnitId, selectedVariantId, choosePurchaseUnit, chooseVariant, updateQuantity, t, language }) {
   const name = getProductName(product, language)
-  const purchaseUnits = getActivePurchaseUnits(product)
-  const selectedUnit = getPurchaseUnit(product, selectedUnitId)
-  const canOrder = product.is_available && purchaseUnits.length > 0 && selectedUnit
-  const buyerNotice = !product.is_available || !purchaseUnits.length ? t.currentlyUnavailable : ''
-  const quantity = cartItem?.purchase_unit_id === selectedUnit?.id ? cartItem.quantity : 0
-  return <article className={`product-row${canOrder ? '' : ' unavailable-product'}`}><ProductImage product={product} imageClassName="" placeholderClassName="product-image-placeholder" language={language} /><div className="product-info"><div className="product-title"><div><h2>{name}</h2></div><span className={`availability${product.is_available ? '' : ' unavailable'}`}>{product.is_available ? t.available : t.unavailable}</span></div>{canOrder ? <><PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} choosePurchaseUnit={choosePurchaseUnit} /><div className="product-actions"><QuantityControl key={selectedUnit.id} product={product} purchaseUnit={selectedUnit} quantity={quantity} updateQuantity={updateQuantity} t={t} language={language} /><strong className="line-total">{formatPrice(quantity * Number(selectedUnit.price), language)}</strong></div></> : <p className="product-unavailable-message">{buyerNotice}</p>}</div></article>
+  return <article className="product-row"><ProductImage product={product} imageClassName="" placeholderClassName="product-image-placeholder" language={language} /><div className="product-info"><div className="product-title"><div><h2>{name}</h2></div><span className="availability">{t.available}</span></div><ProductPurchaseOptions product={product} language={language} t={t} cart={cart} selectedUnitId={selectedUnitId} selectedVariantId={selectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} /></div></article>
 }
 
-function PurchaseUnitOptions({ product, language, t, selectedUnitId, choosePurchaseUnit }) {
-  const purchaseUnits = getActivePurchaseUnits(product)
+function ProductPurchaseOptions({ product, language, t, cart, selectedUnitId, selectedVariantId, choosePurchaseUnit, chooseVariant, updateQuantity }) {
+  const variants = getBuyerVisibleVariants(product)
+  const variant = variants.find((candidate) => candidate.id === selectedVariantId) || variants[0] || null
+  const variantId = variant?.id || null
+  const purchaseUnits = getBuyerPurchaseUnits(product, variantId)
+  const selectedUnit = purchaseUnits.find((unit) => unit.id === selectedUnitId) || purchaseUnits[0]
+  const cartItem = selectedUnit && Object.entries(cart).find(([cartKey, item]) => {
+    const parsed = parseCartLine(cartKey, item)
+    return parsed.productId === product.id
+      && parsed.variantId === variantId
+      && item.purchase_unit_id === selectedUnit.id
+  })?.[1]
+  const quantity = cartItem?.quantity || 0
+
+  if (!purchaseUnits.length || !selectedUnit) return <p className="product-unavailable-message">{t.currentlyUnavailable}</p>
+
+  return <div className="product-purchase-options">
+    {variants.length > 0 && <div className="variety-selection">
+      <span className="variety-selection-label">{t.selectVariety}</span>
+      <div className="variety-card-grid" role="group" aria-label={t.selectVariety}>
+        {variants.map((item) => {
+          const itemUnits = getBuyerPurchaseUnits(product, item.id)
+          const isSelected = item.id === variantId
+          return <button
+            className={`variety-card${isSelected ? ' selected' : ''}`}
+            type="button"
+            key={item.id}
+            aria-pressed={isSelected}
+            onClick={() => chooseVariant(product, item.id)}
+          >
+            <strong className="variety-card-name">{getProductName(item, language)}</strong>
+            <span className="variety-card-prices">
+              {itemUnits.map((unit) => <span key={unit.id}>{formatPrice(unit.price, language)} / {getProductUnit(unit.unit_name, language, t)}</span>)}
+            </span>
+            <span className="variety-card-state">{isSelected ? t.selected : t.selectVariety}</span>
+          </button>
+        })}
+      </div>
+    </div>}
+    <PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} variantId={variantId} choosePurchaseUnit={choosePurchaseUnit} />
+    <div className="product-actions">
+      <QuantityControl key={`${variantId || 'simple'}:${selectedUnit.id}`} product={product} purchaseUnit={selectedUnit} quantity={quantity} updateQuantity={updateQuantity} variantId={variantId} t={t} language={language} />
+      {quantity > 0 && <strong className="line-total">{formatPrice(quantity * Number(selectedUnit.price), language)}</strong>}
+    </div>
+  </div>
+}
+
+function PurchaseUnitOptions({ product, language, t, selectedUnitId, variantId = null, choosePurchaseUnit }) {
+  const purchaseUnits = getBuyerPurchaseUnits(product, variantId)
   return <div className="purchase-unit-options" aria-label={language === 'hi' ? 'खरीद की इकाई और कीमत' : 'Purchase units and prices'}>
-    {purchaseUnits.map((unit) => <button type="button" key={unit.id} className={selectedUnitId === unit.id ? 'selected' : ''} aria-pressed={selectedUnitId === unit.id} onClick={() => choosePurchaseUnit(product, unit.id)}>
+    {purchaseUnits.map((unit) => <button type="button" key={unit.id} className={selectedUnitId === unit.id ? 'selected' : ''} aria-pressed={selectedUnitId === unit.id} onClick={() => choosePurchaseUnit(product, unit.id, variantId)}>
       <span>{getProductUnit(unit.unit_name, language, t)}</span><strong>{formatPrice(unit.price, language)}</strong>
     </button>)}
   </div>
 }
 
-function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, t, language, prominentRemove = false }) {
+function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, variantId = null, t, language, prominentRemove = false }) {
   const productName = getProductName(product, language)
   const unitLabel = getProductUnit(purchaseUnit.unit_name, language, t)
   const supportsFractions = isKilogramUnit(purchaseUnit.unit_name)
@@ -1170,7 +1277,7 @@ function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, t, l
   const [error, setError] = useState('')
 
   const applyQuantity = (nextQuantity) => {
-    updateQuantity(product, nextQuantity, purchaseUnit.id)
+    updateQuantity(product, nextQuantity, purchaseUnit.id, variantId)
     setDraft(nextQuantity > 0 ? String(nextQuantity) : '')
     setHasEdited(false)
     setError('')
@@ -1340,15 +1447,14 @@ function matchesCategory(category, selectedCategory, product = {}) {
   return false
 }
 
-function Cart({ t, language, cartItems, missingCartIds, cart, updateQuantity, subtotal, deliveryCharge, handlingCharge, total, navigate, repeatOrderStatus }) {
+function Cart({ t, language, cartItems, missingCartIds, updateQuantity, subtotal, deliveryCharge, handlingCharge, total, navigate, repeatOrderStatus, varietyDemoMode }) {
   const hasCartItems = cartItems.length > 0 || missingCartIds.length > 0
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.cart}</p><h1>{t.cartReview}</h1></div><a className="text-button" href="#shop">{t.addMoreProduce}</a></div><RepeatOrderFeedback t={t} result={repeatOrderStatus} />{hasCartItems ? <><div className="cart-list">{cartItems.map((product) => {
-    const cartItem = cart[product.id]
-    const selectedUnit = getPurchaseUnit(product, cartItem?.purchase_unit_id)
-    const canOrder = product.is_available && selectedUnit
-    const invalidMessage = !product.is_available ? t.currentlyUnavailable : t.purchaseUnitUnavailable
-    return <div className="cart-line" key={product.id}><div className="cart-product-detail"><strong>{getProductName(product, language)}</strong>{canOrder && <span>{formatPrice(selectedUnit.price, language)} / {getProductUnit(selectedUnit.unit_name, language, t)}</span>}</div>{canOrder ? <QuantityControl key={selectedUnit.id} product={product} purchaseUnit={selectedUnit} quantity={cartItem.quantity} updateQuantity={updateQuantity} t={t} language={language} prominentRemove /> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button></div>}{canOrder && <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong>}</div>
-  })}{missingCartIds.map((productId) => <div className="cart-line cart-invalid-item" key={productId}><div><strong>{t.removedProduct}</strong><p className="product-unavailable-message">{t.productNoLongerAvailable}</p></div><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0)}>{t.remove}</button></div>)}</div><Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated /><p className="notice-line">{t.finalCharges}</p><button className="primary-button full-button" type="button" onClick={() => navigate('checkout')}>{t.checkout}</button></> : <EmptyState t={t} navigate={navigate} />}</div></section>
+  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.cart}</p><h1>{t.cartReview}</h1></div><a className="text-button" href="#shop">{t.addMoreProduce}</a></div>{varietyDemoMode && <p className="demo-mode-banner" role="status">{t.varietyDemoWarning}</p>}<RepeatOrderFeedback t={t} result={repeatOrderStatus} />{hasCartItems ? <><div className="cart-list">{cartItems.map(({ product, cartItem, cartKey, variantId, variant }) => {
+    const selectedUnit = getBuyerPurchaseUnits(product, variantId).find((unit) => unit.id === cartItem.purchase_unit_id)
+    const canOrder = isBuyerProductVisible(product) && selectedUnit
+    const invalidMessage = !product.is_available || product.is_archived || (variantId && (!variant || variant.is_archived || !variant.is_available)) ? t.currentlyUnavailable : t.purchaseUnitUnavailable
+    return <div className="cart-line" key={cartKey}><div className="cart-product-detail"><strong>{getProductName(product, language)}{variant ? ` · ${getProductName(variant, language)}` : ''}</strong>{canOrder && <span>{formatPrice(selectedUnit.price, language)} / {getProductUnit(selectedUnit.unit_name, language, t)}</span>}</div>{canOrder ? <QuantityControl key={`${variantId || 'simple'}:${selectedUnit.id}`} product={product} purchaseUnit={selectedUnit} quantity={cartItem.quantity} updateQuantity={updateQuantity} variantId={variantId} t={t} language={language} prominentRemove /> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0, cartItem.purchase_unit_id, variantId)}>{t.remove}</button></div>}{canOrder && <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong>}</div>
+  })}{missingCartIds.map(({ cartKey, cartItem, productId }) => <div className="cart-line cart-invalid-item" key={cartKey}><div><strong>{t.removedProduct}</strong><p className="product-unavailable-message">{t.productNoLongerAvailable}</p></div><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0, cartItem.purchase_unit_id, cartItem.variant_id)}>{t.remove}</button></div>)}</div><Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated /><p className="notice-line">{t.finalCharges}</p><button className="primary-button full-button" type="button" onClick={() => navigate('checkout')} disabled={varietyDemoMode}>{varietyDemoMode ? t.varietyDemoCheckoutBlocked : t.checkout}</button></> : <EmptyState t={t} navigate={navigate} />}</div></section>
 }
 
 function RepeatOrderFeedback({ t, result }) {
@@ -1377,7 +1483,7 @@ function Summary({ t, language = 'en', subtotal, deliveryCharge, handlingCharge,
   return <div className="summary"><div><span>{t.items}</span><strong>{formatPrice(subtotal, language)}</strong></div><div><span>{t.delivery}{suffix}</span><strong>{displayAmount(deliveryCharge)}</strong></div><div><span>{t.handling}{suffix}</span><strong>{displayAmount(handlingCharge)}</strong></div><div className="summary-total"><span>{t.total}{suffix}</span><strong>{displayAmount(total)}</strong></div></div>
 }
 
-function Checkout({ t, language, session, cartItems, missingCartIds, cart, subtotal, deliveryCharge, handlingCharge, total, orderSubmitted, setOrderSubmitted, setCart, updateQuantity, refreshProducts, navigate }) {
+function Checkout({ t, language, session, cartItems, missingCartIds, cart, subtotal, deliveryCharge, handlingCharge, total, orderSubmitted, setOrderSubmitted, setCart, updateQuantity, refreshProducts, navigate, varietyDemoMode }) {
   const [addresses, setAddresses] = useState([])
   const [selectedAddressId, setSelectedAddressId] = useState('')
   const [deliveryWindow, setDeliveryWindow] = useState('morning')
@@ -1485,6 +1591,10 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
 
   const submitOrder = () => runWithCheckoutSubmissionLock(submittingRef, async () => {
     setError('')
+    if (varietyDemoMode) {
+      setError(t.varietyDemoCheckoutBlocked)
+      return
+    }
     if (!session) {
       setError(t.logInToPlaceOrder)
       return
@@ -1509,22 +1619,38 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
     try {
       const currentProducts = await refreshProducts()
       const productsById = new Map(currentProducts.map((product) => [product.id, product]))
-      const invalidProductIds = Object.entries(cart).filter(([productId, cartItem]) => {
+      const invalidProductIds = Object.entries(cart).filter(([cartKey, cartItem]) => {
+        const { productId, variantId } = parseCartLine(cartKey, cartItem)
         const product = productsById.get(productId)
-        const selectedUnit = getPurchaseUnit(product, cartItem.purchase_unit_id)
-        return !product?.is_available || !selectedUnit || !isValidPurchaseUnitQuantity(cartItem.quantity, selectedUnit.unit_name)
-      }).map(([productId]) => productId)
+        const variant = variantId ? getProductVariants(product).find((candidate) => candidate.id === variantId) : null
+        const selectedUnit = getBuyerPurchaseUnits(product, variantId)
+          .find((unit) => unit.id === cartItem.purchase_unit_id)
+        return !product
+          || !isBuyerProductVisible(product)
+          || (variantId != null && !variant)
+          || !selectedUnit
+          || !isValidPurchaseUnitQuantity(cartItem.quantity, selectedUnit.unit_name)
+      }).map(([cartKey]) => cartKey)
       if (invalidProductIds.length) {
-        const hasArchivedProduct = invalidProductIds.some((productId) => !productsById.has(productId))
-        const hasUnavailableProduct = invalidProductIds.some((productId) => productsById.get(productId) && !productsById.get(productId).is_available)
-        const hasUnavailableUnit = invalidProductIds.some((productId) => {
+        const hasArchivedProduct = invalidProductIds.some((cartKey) => !productsById.has(parseCartLine(cartKey, cart[cartKey]).productId))
+        const hasUnavailableProduct = invalidProductIds.some((cartKey) => {
+          const { productId, variantId } = parseCartLine(cartKey, cart[cartKey])
           const product = productsById.get(productId)
-          return product && !getPurchaseUnit(product, cart[productId]?.purchase_unit_id)
+          const variant = variantId ? getProductVariants(product).find((candidate) => candidate.id === variantId) : null
+          return product && (!product.is_available || product.is_archived || (variantId && (!variant || !variant.is_available || variant.is_archived)))
         })
-        const hasInvalidQuantity = invalidProductIds.some((productId) => {
+        const hasUnavailableUnit = invalidProductIds.some((cartKey) => {
+          const cartItem = cart[cartKey]
+          const { productId, variantId } = parseCartLine(cartKey, cartItem)
           const product = productsById.get(productId)
-          const unit = getPurchaseUnit(product, cart[productId]?.purchase_unit_id)
-          return unit && !isValidPurchaseUnitQuantity(cart[productId]?.quantity, unit.unit_name)
+          return product && !getBuyerPurchaseUnits(product, variantId).some((unit) => unit.id === cartItem?.purchase_unit_id)
+        })
+        const hasInvalidQuantity = invalidProductIds.some((cartKey) => {
+          const cartItem = cart[cartKey]
+          const { productId, variantId } = parseCartLine(cartKey, cartItem)
+          const product = productsById.get(productId)
+          const unit = getBuyerPurchaseUnits(product, variantId).find((candidate) => candidate.id === cartItem?.purchase_unit_id)
+          return unit && !isValidPurchaseUnitQuantity(cartItem?.quantity, unit.unit_name)
         })
         setError([
           hasArchivedProduct ? t.productNoLongerAvailable : '',
@@ -1536,13 +1662,16 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
       }
 
       const order = await createOrder({
-        items: Object.entries(cart).map(([productId, cartItem]) => ({
-          product_id: productId,
-          ...(productsById.get(productId)?.uses_legacy_purchase_units
-            ? {}
-            : { purchase_unit_id: cartItem.purchase_unit_id }),
-          quantity: cartItem.quantity,
-        })),
+        items: Object.entries(cart).map(([cartKey, cartItem]) => {
+          const { productId, variantId } = parseCartLine(cartKey, cartItem)
+          const product = productsById.get(productId)
+          return {
+            product_id: productId,
+            variant_id: variantId || null,
+            ...(product?.uses_legacy_purchase_units || !cartItem.purchase_unit_id ? {} : { purchase_unit_id: cartItem.purchase_unit_id }),
+            quantity: cartItem.quantity,
+          }
+        }),
         deliveryAddressId: selectedAddressId,
         deliveryWindow,
         paymentMethod,
@@ -1611,23 +1740,23 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
             </div>
             <div className="review-box">
               <h2>{t.review}</h2>
-              {cartItems.map((product) => {
-                const cartItem = cart[product.id]
-                const selectedUnit = getPurchaseUnit(product, cartItem?.purchase_unit_id)
-                const canOrder = product.is_available && selectedUnit
-                const invalidMessage = !product.is_available ? t.currentlyUnavailable : t.purchaseUnitUnavailable
-                return <div className="checkout-review-item" key={product.id}>
-                  <span>{getProductName(product, language)} · {cartItem.quantity} {selectedUnit ? getProductUnit(selectedUnit.unit_name, language, t) : ''}</span>
-                  {canOrder ? <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0)}>{t.remove}</button></div>}
+              {cartItems.map(({ product, cartItem, cartKey, variantId, variant }) => {
+                const selectedUnit = getBuyerPurchaseUnits(product, variantId).find((unit) => unit.id === cartItem.purchase_unit_id)
+                const canOrder = isBuyerProductVisible(product) && selectedUnit
+                const invalidMessage = !product.is_available || product.is_archived || (variantId && (!variant || variant.is_archived || !variant.is_available)) ? t.currentlyUnavailable : t.purchaseUnitUnavailable
+                return <div className="checkout-review-item" key={cartKey}>
+                  <span>{getProductName(product, language)}{variant ? ` · ${getProductName(variant, language)}` : ''} · {cartItem.quantity} {selectedUnit ? getProductUnit(selectedUnit.unit_name, language, t) : ''}</span>
+                  {canOrder ? <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0, cartItem.purchase_unit_id, variantId)}>{t.remove}</button></div>}
                 </div>
               })}
-              {missingCartIds.map((productId) => <div className="checkout-review-item cart-invalid-item" key={productId}><span>{t.removedProduct}</span><div><p className="product-unavailable-message">{t.productNoLongerAvailable}</p><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0)}>{t.remove}</button></div></div>)}
+              {missingCartIds.map(({ cartKey, cartItem, productId }) => <div className="checkout-review-item cart-invalid-item" key={cartKey}><span>{t.removedProduct}</span><div><p className="product-unavailable-message">{t.productNoLongerAvailable}</p><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0, cartItem.purchase_unit_id, cartItem.variant_id)}>{t.remove}</button></div></div>)}
               <Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated />
             </div>
             <p className="notice-line">{t.finalCharges}</p>
             {error && <p className="auth-feedback error" role="alert">{error}</p>}
             {checkoutAttemptError && <div className="auth-feedback error" role="alert">{checkoutAttemptError} <button className="text-button" type="button" onClick={() => setCheckoutAttemptRetry((current) => current + 1)}>{t.retry}</button></div>}
-            <button className="primary-button full-button" type="button" onClick={submitOrder} disabled={submitting || loadingAddresses || !addresses.length || !selectedAddressId || !checkoutAttemptMatches}>{submitting ? t.placingOrder : t.confirm}</button>
+            {varietyDemoMode && <p className="demo-mode-banner" role="status">{t.varietyDemoCheckoutBlocked}</p>}
+            <button className="primary-button full-button" type="button" onClick={submitOrder} disabled={varietyDemoMode || submitting || loadingAddresses || !addresses.length || !selectedAddressId || !checkoutAttemptMatches}>{varietyDemoMode ? t.varietyDemoCheckoutBlocked : submitting ? t.placingOrder : t.confirm}</button>
           </>
         )}
       </div>
@@ -2058,7 +2187,7 @@ function Orders({ t, language, session, navigate, repeatPreviousOrder, repeatOrd
                 <p className="notice-line">{formatProductRequestDate(order.created_at, language)}</p>
                 {order.items?.map((item) => (
                   <div className="order-summary-line" key={item.id}>
-                    <span>{item.product_name} · {item.quantity} {getProductUnit(item.product_unit, language, t)}</span>
+                    <span>{item.product_name}{item.variant_name ? ` · ${item.variant_name}` : ''} · {item.quantity} {getProductUnit(item.product_unit, language, t)}</span>
                     <strong>{formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong>
                   </div>
                 ))}
@@ -2412,7 +2541,7 @@ function OrderDetail({ t, language, session, orderId, navigate }) {
   }
 
   const { order, items } = result
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.orders}</p><h1>{t.orderDetails}</h1></div><button className="secondary-button" type="button" onClick={reloadOrder} disabled={loading}>{t.orderDetailsRefresh}</button></div><div className="plain-panel"><p><strong>{t.orderId}:</strong> {getBuyerFacingOrderNumber(order)}</p><p><strong>{t.status}:</strong> {translateOrderValue(order.order_status, t, 'status')} · <strong>{t.payment}:</strong> {translateOrderValue(order.payment_status, t, 'payment')}</p>{items.map((item) => <div className="order-summary-line" key={item.id}><span>{item.product_name} · {item.quantity} {getProductUnit(item.product_unit, language, t)}</span><strong>{formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong></div>)}<Summary t={t} language={language} subtotal={order.subtotal} deliveryCharge={order.delivery_charge} handlingCharge={order.handling_charge} total={order.total} /></div><button className="secondary-button" type="button" onClick={() => navigate('orders')}>{t.orders}</button></div></section>
+  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.orders}</p><h1>{t.orderDetails}</h1></div><button className="secondary-button" type="button" onClick={reloadOrder} disabled={loading}>{t.orderDetailsRefresh}</button></div><div className="plain-panel"><p><strong>{t.orderId}:</strong> {getBuyerFacingOrderNumber(order)}</p><p><strong>{t.status}:</strong> {translateOrderValue(order.order_status, t, 'status')} · <strong>{t.payment}:</strong> {translateOrderValue(order.payment_status, t, 'payment')}</p>{items.map((item) => <div className="order-summary-line" key={item.id}><span>{item.product_name}{item.variant_name ? ` · ${item.variant_name}` : ''} · {item.quantity} {getProductUnit(item.product_unit, language, t)}</span><strong>{formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong></div>)}<Summary t={t} language={language} subtotal={order.subtotal} deliveryCharge={order.delivery_charge} handlingCharge={order.handling_charge} total={order.total} /></div><button className="secondary-button" type="button" onClick={() => navigate('orders')}>{t.orders}</button></div></section>
 }
 
 function ProfessionalView({ role, t, language }) {
@@ -2424,14 +2553,29 @@ function SupplierView({ t, language }) {
   return <section className="page-section"><div className="content-width"><div className="page-heading"><div><p className="section-kicker">{t.supplierPortal}</p><h1>{t.supplierTitle}</h1></div><span className="demo-badge">{t.prototypeView}</span></div><div className="supplier-grid"><div className="plain-panel"><h2>{t.registration}</h2><p>{t.supplierRegistrationText}</p><button className="primary-button" type="button">{t.registerSupplier}</button></div><div className="plain-panel"><h2>{t.demandExample}</h2><div className="table-list"><div><span>{t.fiveDayDemand}</span><strong>{language === 'hi' ? '200 किलो' : '200 kg'}</strong></div><div><span>{t.grade}</span><strong>{t.toBeDecided}</strong></div><div><span>{t.quoteTime}</span><strong>{t.notAvailable}</strong></div></div><p className="notice-line">{t.demandDisclaimer}</p></div></div></div></section>
 }
 
+function makeAdminProductDraft(product) {
+  const variants = getProductVariants(product)
+  return {
+    units: (product.purchase_units || [])
+      .filter((unit) => unit.variant_id == null)
+      .map((unit) => ({ ...unit, price: String(unit.price) })),
+    isAvailable: Boolean(product.is_available),
+    variants: variants.map((variant) => ({
+      ...variant,
+      purchase_units: (variant.purchase_units || []).map((unit) => ({ ...unit, price: String(unit.price) })),
+    })),
+    hasVarieties: variants.length > 0,
+  }
+}
+
 function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipStatus, adminMembershipError, navigate, onSignOut }) {
   const [products, setProducts] = useState([])
   const [drafts, setDrafts] = useState({})
   const [feedback, setFeedback] = useState({})
-  const [pendingAvailability, setPendingAvailability] = useState({})
   const [loadingState, setLoadingState] = useState('checking')
   const [loadingError, setLoadingError] = useState('')
   const [savingProductId, setSavingProductId] = useState('')
+  const [pendingAvailability, setPendingAvailability] = useState({})
   const savingProductIdRef = useRef('')
   const [reloadKey, setReloadKey] = useState(0)
   const [activeSection, setActiveSection] = useState('dashboard')
@@ -2497,10 +2641,7 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
         setProducts(loadedProducts)
         setDrafts(Object.fromEntries(loadedProducts.map((product) => [
           product.id,
-          {
-            units: (product.purchase_units || []).map((unit) => ({ ...unit, price: String(unit.price) })),
-            isAvailable: Boolean(product.is_available),
-          },
+          makeAdminProductDraft(product),
         ])))
         setLoadingState('ready')
       } catch (error) {
@@ -2526,49 +2667,131 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
     setFeedback((current) => ({ ...current, [productId]: null }))
   }
 
-  const saveProduct = async (product) => {
+  const saveProduct = async (product, draftOverride = null) => {
     if (savingProductIdRef.current) {
       setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminSaveInProgress } }))
       return
     }
-    const draft = drafts[product.id]
-    if (!draft?.units?.length) return
+    const draft = draftOverride || drafts[product.id]
+    if (!draft) return false
+    const persistedVariants = getProductVariants(product)
+    const hasPersistedVariants = persistedVariants.length > 0
+    const hasDraftVariants = Array.isArray(draft.variants) && draft.variants.length > 0
+    const parentUnits = (product.purchase_units || []).filter((unit) => unit.variant_id == null)
+    let availabilityError = null
+    let savedProduct = null
+    const isFirstVarietySave = !hasPersistedVariants && hasDraftVariants
+    if (isFirstVarietySave && draft.variants.length !== 1) {
+      setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminSaveVarietiesOneAtATime } }))
+      return false
+    }
+    if (!hasPersistedVariants && !draft.units?.length && !hasDraftVariants) return false
 
     savingProductIdRef.current = product.id
     setSavingProductId(product.id)
     setFeedback((current) => ({ ...current, [product.id]: null }))
     try {
-      const { savedUnits, savedProduct, availabilityError } = await saveProductUnitsAndAvailability({
-        productId: product.id,
-        units: draft.units,
-        isAvailable: draft.isAvailable,
-        saveUnits: saveAdminProductUnits,
-        saveAvailability: updateAdminProductAvailability,
-      })
-      const activeUnit = (savedUnits || []).filter((unit) => unit.is_active).sort((left, right) => left.sort_order - right.sort_order)[0]
-      const persistedAvailability = availabilityError
-        ? product.is_available
-        : typeof savedProduct?.is_available === 'boolean'
-          ? savedProduct.is_available
-          : draft.isAvailable
+      let savedVariants = persistedVariants
+      let savedUnits
+      if (isFirstVarietySave) {
+        const varietyValidation = validateProductVariantDrafts(draft.variants)
+        if (varietyValidation.error) throw new Error(varietyValidation.error)
+        if (varietyValidation.value[0].id) throw new Error('A new variety draft cannot already have a saved ID.')
+        const createdVariant = parentUnits.length > 0
+          ? await convertAdminSimpleProductToFirstVariant(product.id, varietyValidation.value[0])
+          : await createAdminProductVariant(product.id, varietyValidation.value[0])
+        savedVariants = [createdVariant]
+        savedUnits = createdVariant.purchase_units || []
+      } else if (hasPersistedVariants) {
+        const varietyValidation = validateProductVariantDrafts(draft.variants || [])
+        if (varietyValidation.error) throw new Error(varietyValidation.error)
+        const draftVariantIds = new Set()
+        const savedById = new Map()
+        const persistedById = new Map(persistedVariants.map((variant) => [variant.id, variant]))
 
+        for (const variant of draft.variants || []) {
+          if (!variant.id) continue
+          if (!persistedById.has(variant.id)) {
+            throw new Error('A draft variety ID does not belong to this product.')
+          }
+          if (draftVariantIds.has(variant.id)) {
+            throw new Error('A variety cannot appear more than once in the saved draft.')
+          }
+          draftVariantIds.add(variant.id)
+        }
+
+        for (const persistedVariant of persistedVariants) {
+          if (!draftVariantIds.has(persistedVariant.id)) {
+            if (persistedVariant.is_archived) {
+              savedById.set(persistedVariant.id, persistedVariant)
+            } else {
+              const archived = await archiveAdminProductVariant(persistedVariant.id)
+              savedById.set(persistedVariant.id, { ...persistedVariant, ...archived })
+            }
+          }
+        }
+
+        for (const variant of draft.variants || []) {
+          if (variant.id) {
+            const persistedVariant = persistedById.get(variant.id)
+            let savedVariant = await updateAdminProductVariant({
+              ...variant,
+              is_archived: Boolean(persistedVariant.is_archived),
+            })
+            if (Boolean(variant.is_archived) !== Boolean(persistedVariant.is_archived)) {
+              const archiveResult = variant.is_archived
+                ? await archiveAdminProductVariant(variant.id)
+                : await restoreAdminProductVariant(variant.id)
+              savedVariant = { ...savedVariant, ...archiveResult }
+            }
+            savedById.set(savedVariant.id, savedVariant)
+          } else {
+            let savedVariant = await createAdminProductVariant(product.id, variant)
+            if (variant.is_archived) {
+              const archiveResult = await archiveAdminProductVariant(savedVariant.id)
+              savedVariant = { ...savedVariant, ...archiveResult }
+            }
+            savedById.set(savedVariant.id, savedVariant)
+          }
+        }
+
+        savedVariants = [...savedById.values()].sort((left, right) => (
+          Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)
+        ))
+        savedUnits = [
+          ...parentUnits,
+          ...savedVariants.flatMap((variant) => variant.purchase_units || []),
+        ]
+      } else {
+        savedUnits = await saveAdminProductUnits(product.id, draft.units)
+        try {
+          savedProduct = await updateAdminProductAvailability(product.id, draft.isAvailable)
+        } catch (error) {
+          availabilityError = error
+        }
+      }
+
+      if (!isFirstVarietySave && hasPersistedVariants) {
+        savedProduct = await updateAdminProductAvailability(product.id, draft.isAvailable)
+      }
+      const activeUnit = (savedUnits || []).filter((unit) => unit.variant_id == null && unit.is_active).sort((left, right) => left.sort_order - right.sort_order)[0]
+
+      const updatedProduct = {
+        ...product,
+        ...(savedProduct && typeof savedProduct === 'object' ? savedProduct : {}),
+        unit: hasPersistedVariants ? product.unit : activeUnit?.unit_name || product.unit,
+        price: hasPersistedVariants ? product.price : activeUnit?.price ?? product.price,
+        is_available: isFirstVarietySave ? product.is_available : draft.isAvailable,
+        purchase_units: savedUnits,
+        variants: savedVariants,
+      }
       setProducts((current) => current.map((currentProduct) => {
         if (currentProduct.id !== product.id) return currentProduct
-        return {
-          ...currentProduct,
-          ...(savedProduct && typeof savedProduct === 'object' ? savedProduct : {}),
-          unit: activeUnit?.unit_name || currentProduct.unit,
-          price: activeUnit?.price ?? currentProduct.price,
-          is_available: persistedAvailability,
-          purchase_units: savedUnits,
-        }
+        return updatedProduct
       }))
       setDrafts((current) => ({
         ...current,
-        [product.id]: {
-          units: savedUnits.map((unit) => ({ ...unit, price: String(unit.price) })),
-          isAvailable: persistedAvailability,
-        },
+        [product.id]: makeAdminProductDraft(updatedProduct),
       }))
       if (availabilityError) {
         setPendingAvailability((current) => ({ ...current, [product.id]: draft.isAvailable }))
@@ -2576,7 +2799,7 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
           ...current,
           [product.id]: {
             type: 'error',
-            message: `${t.adminPartialSave} ${availabilityError?.message || ''}`.trim(),
+            message: `${t.adminPartialSave} ${availabilityError.message || ''}`.trim(),
           },
         }))
       } else {
@@ -2585,17 +2808,50 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
           delete next[product.id]
           return next
         })
-        setFeedback((current) => ({ ...current, [product.id]: { type: 'success', message: t.adminSaved } }))
+        setFeedback((current) => ({
+          ...current,
+          [product.id]: {
+            type: 'success',
+            message: t.adminSaved,
+          },
+        }))
       }
+      return true
     } catch (error) {
       console.error('Unable to update admin product listing', error)
+      const validationMessages = {
+        missingNames: t.adminMissingVarietyNames,
+        duplicateVarieties: t.adminDuplicateVarieties,
+        missingUnits: t.adminVarietyUnitsRequired,
+        invalidUnitName: t.adminInvalidVarietyUnit,
+        duplicateUnits: t.adminDuplicateVarietyUnits,
+        invalidPrice: t.adminInvalidVarietyPrice,
+        noActiveUnit: t.adminVarietyActiveUnitRequired,
+      }
+      const validationMessage = validationMessages[error?.message]
+      let detail = validationMessage || error?.message || ''
+      if (!validationMessage) {
+        try {
+          const refreshedProducts = await getAdminProducts()
+          const refreshedProduct = refreshedProducts.find((item) => item.id === product.id)
+          if (!refreshedProduct) throw new Error('The saved product was not returned during refresh.')
+          setProducts((current) => current.map((item) => item.id === product.id ? refreshedProduct : item))
+          setDrafts((current) => ({
+            ...current,
+            [product.id]: makeAdminProductDraft(refreshedProduct),
+          }))
+        } catch (refreshError) {
+          detail = `${detail} ${t.adminRefreshAfterSaveError}${refreshError?.message ? ` ${refreshError.message}` : ''}`
+        }
+      }
       setFeedback((current) => ({
         ...current,
         [product.id]: {
           type: 'error',
-          message: `${t.adminSaveError}${error?.message ? ` ${error.message}` : ''}`,
+          message: `${t.adminSaveError}${detail ? ` ${detail}` : ''}`,
         },
       }))
+      return false
     } finally {
       savingProductIdRef.current = ''
       setSavingProductId('')
@@ -2643,6 +2899,172 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
           message: `${t.adminAvailabilityRetryError}${error?.message ? ` ${error.message}` : ''}`,
         },
       }))
+    } finally {
+      savingProductIdRef.current = ''
+      setSavingProductId('')
+    }
+  }
+
+  const saveProductDetails = async (product, draft) => {
+    if (savingProductIdRef.current) {
+      setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: t.adminSaveInProgress } }))
+      return false
+    }
+
+    savingProductIdRef.current = product.id
+    setSavingProductId(product.id)
+    setFeedback((current) => ({ ...current, [product.id]: null }))
+    let uploadedPath = null
+    try {
+      if (draft.imageFile) uploadedPath = await uploadProductImage(draft.imageFile)
+      const savedRow = await updateAdminProductDetails({
+        productId: product.id,
+        nameEn: draft.nameEn,
+        nameHi: draft.nameHi,
+        category: draft.category,
+        imagePath: uploadedPath || product.image_url || null,
+        isAvailable: draft.isAvailable,
+      })
+      const updatedProduct = mergeUpdatedProductDetails(product, savedRow)
+      setProducts((current) => current.map((item) => item.id === product.id ? updatedProduct : item))
+      setDrafts((current) => ({ ...current, [product.id]: makeAdminProductDraft(updatedProduct) }))
+
+      let successMessage = t.adminProductDetailsSaved
+      if (uploadedPath && product.image_url && product.image_url !== uploadedPath) {
+        try {
+          await removeUploadedProductImage(product.image_url)
+        } catch (cleanupError) {
+          successMessage = `${successMessage} ${t.adminImageCleanupWarning}${cleanupError?.message ? ` ${cleanupError.message}` : ''}`
+        }
+      }
+      setFeedback((current) => ({
+        ...current,
+        [product.id]: { type: 'success', message: successMessage },
+      }))
+      return true
+    } catch (error) {
+      let detail = error?.message || ''
+      if (uploadedPath) {
+        try {
+          await removeUploadedProductImage(uploadedPath)
+        } catch (cleanupError) {
+          detail = `${detail} ${t.adminImageCleanupWarning}${cleanupError?.message ? ` ${cleanupError.message}` : ''}`
+        }
+      }
+      console.error('Unable to update admin product details', error)
+      setFeedback((current) => ({
+        ...current,
+        [product.id]: { type: 'error', message: `${t.adminProductDetailsSaveError}${detail ? ` ${detail}` : ''}` },
+      }))
+      return false
+    } finally {
+      savingProductIdRef.current = ''
+      setSavingProductId('')
+    }
+  }
+
+  const saveParentPurchaseUnits = async (product, units) => {
+    if (savingProductIdRef.current) throw new Error(t.adminSaveInProgress)
+    savingProductIdRef.current = product.id
+    setSavingProductId(product.id)
+    setFeedback((current) => ({ ...current, [product.id]: null }))
+    try {
+      const savedParentUnits = await saveAdminProductUnits(product.id, units)
+      const variantUnits = (product.purchase_units || []).filter((unit) => unit.variant_id != null)
+      const sortedParentUnits = [...savedParentUnits].sort((left, right) => (
+        Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)
+      ))
+      const firstActiveUnit = sortedParentUnits.find((unit) => unit.is_active)
+      const updatedProduct = {
+        ...product,
+        unit: firstActiveUnit?.unit_name || product.unit,
+        price: firstActiveUnit?.price ?? product.price,
+        purchase_units: [...sortedParentUnits, ...variantUnits],
+      }
+      setProducts((current) => current.map((item) => item.id === product.id ? updatedProduct : item))
+      const refreshedDraft = makeAdminProductDraft(updatedProduct)
+      setDrafts((current) => {
+        const existingDraft = current[product.id]
+        return {
+          ...current,
+          [product.id]: existingDraft
+            ? { ...existingDraft, units: refreshedDraft.units }
+            : refreshedDraft,
+        }
+      })
+      return sortedParentUnits
+    } catch (error) {
+      console.error('Unable to save parent purchase units', error)
+      throw error
+    } finally {
+      savingProductIdRef.current = ''
+      setSavingProductId('')
+    }
+  }
+
+  const saveSingleVariant = async (product, variantDraft, reportFeedback = false) => {
+    if (savingProductIdRef.current) throw new Error(t.adminSaveInProgress)
+    savingProductIdRef.current = product.id
+    setSavingProductId(product.id)
+    if (reportFeedback) setFeedback((current) => ({ ...current, [product.id]: null }))
+    try {
+      const existingVariants = getProductVariants(product)
+      const hasParentUnits = (product.purchase_units || []).some((unit) => unit.variant_id == null)
+      const isFirstVarietyConversion = !variantDraft.id && existingVariants.length === 0 && hasParentUnits
+      const savedVariant = await saveAdminProductVariant(product, variantDraft, {
+        update: updateAdminProductVariant,
+        convert: convertAdminSimpleProductToFirstVariant,
+        create: createAdminProductVariant,
+      })
+      const otherUnits = (product.purchase_units || []).filter((unit) => (
+        unit.variant_id !== savedVariant.id
+        && !(isFirstVarietyConversion && unit.variant_id == null)
+      ))
+      const variantsById = new Map(getProductVariants(product).map((variant) => [variant.id, variant]))
+      variantsById.set(savedVariant.id, savedVariant)
+      const updatedVariants = [...variantsById.values()].sort((left, right) => (
+        Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)
+      ))
+      const updatedProduct = {
+        ...product,
+        variants: updatedVariants,
+        purchase_units: [...otherUnits, ...(savedVariant.purchase_units || [])],
+      }
+      setProducts((current) => current.map((item) => item.id === product.id ? updatedProduct : item))
+      const refreshedDraft = makeAdminProductDraft(updatedProduct)
+      setDrafts((current) => {
+        const existingDraft = current[product.id]
+        if (!existingDraft) return { ...current, [product.id]: refreshedDraft }
+
+        const existingVariants = existingDraft.variants || []
+        let savedIndex = existingVariants.findIndex((variant) => variant.id === savedVariant.id)
+        if (savedIndex < 0 && !variantDraft.id) {
+          savedIndex = existingVariants.findIndex((variant) => (
+            !variant.id
+            && variant.name_en === variantDraft.name_en
+            && variant.name_hi === variantDraft.name_hi
+            && variant.sort_order === variantDraft.sort_order
+          ))
+        }
+        const updatedVariants = existingVariants.slice()
+        if (savedIndex < 0) updatedVariants.push(savedVariant)
+        else updatedVariants[savedIndex] = savedVariant
+
+        return {
+          ...current,
+          [product.id]: { ...existingDraft, variants: updatedVariants, hasVarieties: true },
+        }
+      })
+      if (reportFeedback) {
+        setFeedback((current) => ({ ...current, [product.id]: { type: 'success', message: t.adminVarietySaved } }))
+      }
+      return savedVariant
+    } catch (error) {
+      console.error('Unable to save variety or its purchase units', error)
+      if (reportFeedback) {
+        setFeedback((current) => ({ ...current, [product.id]: { type: 'error', message: `${t.adminVarietySaveError} ${error?.message || ''}` } }))
+      }
+      throw error
     } finally {
       savingProductIdRef.current = ''
       setSavingProductId('')
@@ -2714,10 +3136,7 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
     setProducts((current) => [...current, activeProduct].sort((left, right) => left.name_en.localeCompare(right.name_en)))
     setDrafts((current) => ({
       ...current,
-      [activeProduct.id]: {
-        units: (activeProduct.purchase_units || []).map((unit) => ({ ...unit, price: String(unit.price) })),
-        isAvailable: Boolean(activeProduct.is_available),
-      },
+      [activeProduct.id]: makeAdminProductDraft(activeProduct),
     }))
   }
 
@@ -2733,6 +3152,9 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
       pendingAvailability={pendingAvailability}
       retryAvailabilitySave={retryAvailabilitySave}
       saveProduct={saveProduct}
+      saveProductDetails={saveProductDetails}
+      saveParentPurchaseUnits={saveParentPurchaseUnits}
+      saveSingleVariant={saveSingleVariant}
       setProductArchived={setProductArchived}
       savingProductId={savingProductId}
       session={session}
@@ -2743,22 +3165,8 @@ function AdminView({ t, language, session, verifiedAdminUserId, adminMembershipS
   )
 }
 
-function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, language, onSignOut, products, pendingAvailability, retryAvailabilitySave, saveProduct, setProductArchived, savingProductId, session, setActiveSection, t, updateDraft }) {
-  const [productSearch, setProductSearch] = useState('')
-  const [categoryFilter, setCategoryFilter] = useState('all')
-  const [availabilityFilter, setAvailabilityFilter] = useState('all')
+function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, language, onSignOut, products, pendingAvailability, retryAvailabilitySave, saveProduct, saveProductDetails, saveParentPurchaseUnits, saveSingleVariant, setProductArchived, savingProductId, session, setActiveSection, t, updateDraft }) {
   const archivedView = activeSection === 'archived-products'
-  const sectionProducts = products.filter((product) => Boolean(product.is_archived) === archivedView)
-  const categories = [...new Set(sectionProducts.map((product) => product.category).filter(Boolean))]
-  const normalizedSearch = productSearch.trim().toLowerCase()
-  const visibleProducts = sectionProducts.filter((product) => {
-    const matchesSearch = `${product.name_en || ''} ${product.name_hi || ''} ${product.category || ''}`.toLowerCase().includes(normalizedSearch)
-    const matchesCategory = categoryFilter === 'all' || product.category === categoryFilter
-    const matchesAvailability = availabilityFilter === 'all'
-      || (availabilityFilter === 'available' && product.is_available)
-      || (availabilityFilter === 'unavailable' && !product.is_available)
-    return matchesSearch && matchesCategory && matchesAvailability
-  })
   const sections = [
     { id: 'dashboard', label: t.adminDashboard },
     { id: 'orders', label: t.adminOrdersNavigation },
@@ -2770,13 +3178,6 @@ function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, la
   const sectionTitle = activeSection === 'orders'
     ? t.adminOrdersTitle
     : sections.find(({ id }) => id === activeSection)?.label || t.adminDashboard
-
-  const confirmArchiveChange = (product, isArchived) => {
-    const message = isArchived ? t.adminConfirmArchive : t.adminConfirmRestore
-    if (window.confirm(message)) {
-      void setProductArchived(product, isArchived)
-    }
-  }
 
   return (
     <div className="admin-workspace">
@@ -2797,88 +3198,479 @@ function AdminWorkspace({ activeSection, addCreatedProduct, drafts, feedback, la
           ))}
         </nav>
         <section className="admin-main">
-          <div className="admin-main-heading">
-            <p className="section-kicker">{t.adminWorkspaceLabel}</p>
-            <h1>{sectionTitle}</h1>
-          </div>
+          {(activeSection === 'products' || archivedView)
+            ? <div className="admin-products-page-heading">
+              <div>
+                <p className="section-kicker">{t.adminWorkspaceLabel}</p>
+                <h1>{archivedView ? t.adminArchivedProducts : t.adminProductsNavigation}</h1>
+                <p>{archivedView ? t.adminArchivedDescription : t.adminDescription}</p>
+              </div>
+              {!archivedView && <button className="primary-button" type="button" onClick={() => setActiveSection('add-product')}>{t.adminAddProductNavigation}</button>}
+            </div>
+            : <div className="admin-main-heading">
+              <p className="section-kicker">{t.adminWorkspaceLabel}</p>
+              <h1>{sectionTitle}</h1>
+            </div>}
           {activeSection === 'dashboard' && <AdminDashboard products={products} t={t} />}
           {activeSection === 'orders' && <AdminOrders language={language} t={t} />}
           {activeSection === 'product-requests' && <AdminProductRequests language={language} t={t} />}
           {(activeSection === 'products' || archivedView) && (
-            <section className="admin-section-content">
-              <p className="lead-copy">{archivedView ? t.adminArchivedDescription : t.adminDescription}</p>
-              <div className="admin-product-filters">
-                <label htmlFor="admin-product-search">{t.adminSearchProducts}<input id="admin-product-search" type="search" value={productSearch} onChange={(event) => setProductSearch(event.target.value)} /></label>
-                <label htmlFor="admin-category-filter">{t.adminFilterCategory}<select id="admin-category-filter" value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}><option value="all">{t.adminFilterAll}</option>{categories.map((category) => <option key={category} value={category}>{getAdminCategoryLabel(category, t)}</option>)}</select></label>
-                <label htmlFor="admin-availability-filter">{t.adminFilterAvailability}<select id="admin-availability-filter" value={availabilityFilter} onChange={(event) => setAvailabilityFilter(event.target.value)}><option value="all">{t.adminFilterAll}</option><option value="available">{t.adminAvailable}</option><option value="unavailable">{t.adminUnavailable}</option></select></label>
-              </div>
-              {visibleProducts.length ? (
-                <div className="admin-product-list">
-                  {visibleProducts.map((product) => {
-                    const draft = drafts[product.id]
-                    const productFeedback = feedback[product.id]
-                    const productIsArchived = Boolean(product.is_archived)
-                    return (
-                      <article className={`admin-product-card${productIsArchived ? ' archived' : ''}`} key={product.id}>
-                        <ProductImage product={product} imageClassName="admin-product-image" placeholderClassName="admin-product-image-placeholder" language={language} />
-                        <div className="admin-product-card-content">
-                          <div className="admin-product-details">
-                            <div>
-                              <h2>{getProductName(product, language)}</h2>
-                              <p>{product.name_en !== product.name_hi ? (language === 'hi' ? product.name_en : product.name_hi) : ''}</p>
-                            </div>
-                            <span className={`availability${product.is_available && !productIsArchived ? '' : ' unavailable'}`}>
-                              {productIsArchived ? t.adminArchivedStatus : product.is_available ? t.adminAvailable : t.adminUnavailable}
-                            </span>
-                          </div>
-                          <dl className="admin-product-meta">
-                            <div><dt>{t.adminCategory}</dt><dd>{product.category || '—'}</dd></div>
-                            <div className="admin-unit-price-list"><dt>{t.adminUnitPrices}</dt><dd>{(product.purchase_units || []).map((unit) => <span className={unit.is_active ? '' : 'inactive-unit'} key={unit.id}>{unit.unit_name}: {formatPrice(unit.price, language)}{unit.is_active ? '' : ` · ${t.adminUnitInactive}`}</span>)}</dd></div>
-                          </dl>
-                          {!productIsArchived && <div className="admin-product-controls">
-                            <AdminPurchaseUnitEditor
-                              units={draft?.units || []}
-                              disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}
-                              t={t}
-                              onChange={(units) => updateDraft(product.id, { units })}
-                            />
-                            <label className="checkbox-label" htmlFor={`admin-available-${product.id}`}>
-                              <input id={`admin-available-${product.id}`} type="checkbox" checked={draft?.isAvailable || false} onChange={(event) => updateDraft(product.id, { isAvailable: event.target.checked })} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)} />
-                              {t.adminAvailable}
-                            </label>
-                            <button className="primary-button" type="button" onClick={() => saveProduct(product)} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}>
-                              {savingProductId === product.id ? t.adminSaving : t.adminSave}
-                            </button>
-                          </div>}
-                          <div className="admin-product-actions">
-                            {productIsArchived
-                              ? <button className="secondary-button" type="button" onClick={() => confirmArchiveChange(product, false)} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}>{savingProductId === product.id ? t.adminSaving : t.adminRestoreProduct}</button>
-                              : <button className="text-button danger-button" type="button" onClick={() => confirmArchiveChange(product, true)} disabled={savingProductId === product.id || Object.prototype.hasOwnProperty.call(pendingAvailability, product.id)}>{savingProductId === product.id ? t.adminSaving : t.adminArchiveProduct}</button>}
-                          </div>
-                          {productFeedback && !Object.prototype.hasOwnProperty.call(pendingAvailability, product.id) && <p className={`auth-feedback ${productFeedback.type}`} role={productFeedback.type === 'success' ? 'status' : 'alert'}>{productFeedback.message}</p>}
-                          {Object.prototype.hasOwnProperty.call(pendingAvailability, product.id) && <>
-                            <p className="auth-feedback error" role="alert">{productFeedback?.type === 'error' ? productFeedback.message : t.adminPartialSave}</p>
-                            <button
-                              className="secondary-button"
-                              type="button"
-                              onClick={() => retryAvailabilitySave(product)}
-                              disabled={savingProductId === product.id}
-                            >
-                              {savingProductId === product.id ? t.adminRetryingAvailability : t.adminRetryAvailability}
-                            </button>
-                          </>}
-                        </div>
-                      </article>
-                    )
-                  })}
-                </div>
-              ) : <div className="empty-state"><h2>{sectionProducts.length ? t.adminNoFilterResults : archivedView ? t.adminNoArchivedProducts : t.adminNoProducts}</h2></div>}
-            </section>
+            <AdminProductsWorkspace
+              key={archivedView ? 'archived-products' : 'active-products'}
+              archivedView={archivedView}
+              drafts={drafts}
+              feedback={feedback}
+              language={language}
+              products={products}
+              pendingAvailability={pendingAvailability}
+              retryAvailabilitySave={retryAvailabilitySave}
+              saveProduct={saveProduct}
+              saveProductDetails={saveProductDetails}
+              saveParentPurchaseUnits={saveParentPurchaseUnits}
+              saveSingleVariant={saveSingleVariant}
+              savingProductId={savingProductId}
+              setProductArchived={setProductArchived}
+              t={t}
+              updateDraft={updateDraft}
+            />
           )}
-          {activeSection === 'add-product' && <AdminCreateProductForm t={t} onCreated={addCreatedProduct} />}
+          {activeSection === 'add-product' && <AdminCreateProductForm language={language} t={t} onCreated={addCreatedProduct} />}
         </section>
       </div>
     </div>
+  )
+}
+
+function AdminProductsWorkspace({ archivedView, drafts, feedback, language, products, pendingAvailability, retryAvailabilitySave, saveProduct, saveProductDetails, saveParentPurchaseUnits, saveSingleVariant, savingProductId, setProductArchived, t, updateDraft }) {
+  const [search, setSearch] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState(archivedView ? 'archived' : 'active')
+  const [page, setPage] = useState(0)
+  const [selectedProductId, setSelectedProductId] = useState('')
+  const [selectedTab, setSelectedTab] = useState('varieties')
+  const [varietyStatusFilter, setVarietyStatusFilter] = useState('active')
+  const [expandedVarietyKey, setExpandedVarietyKey] = useState('')
+  const [editingVarietyKey, setEditingVarietyKey] = useState('')
+  const [productEditorOpen, setProductEditorOpen] = useState(false)
+  const [productEditDraft, setProductEditDraft] = useState(null)
+  const pageSize = 7
+
+  const categories = [...new Set(products.map((product) => product.category).filter(Boolean))]
+  const editableCategories = [
+    { value: 'Vegetables', label: t.vegetables },
+    { value: 'Fruits', label: t.fruits },
+    { value: 'Leafy Greens', label: t.adminCategoryLeafyGreens },
+    { value: 'Roots & Tubers', label: t.adminCategoryRootsTubers },
+    { value: 'Exotics', label: t.adminCategoryExotics },
+    { value: 'Seasonal', label: t.adminCategorySeasonal },
+  ]
+  const normalizedSearch = search.trim().toLocaleLowerCase()
+  const filteredProducts = products.filter((product) => {
+    const matchesSearch = `${product.name_en || ''} ${product.name_hi || ''}`.toLocaleLowerCase().includes(normalizedSearch)
+    const matchesCategory = categoryFilter === 'all' || product.category === categoryFilter
+    const matchesStatus = statusFilter === 'all'
+      || (statusFilter === 'active' && !product.is_archived)
+      || (statusFilter === 'archived' && product.is_archived)
+    return matchesSearch && matchesCategory && matchesStatus
+  })
+  const pageCount = Math.max(1, Math.ceil(filteredProducts.length / pageSize))
+  const currentPage = Math.min(page, pageCount - 1)
+  const pageProducts = filteredProducts.slice(currentPage * pageSize, (currentPage + 1) * pageSize)
+  const selectedProduct = pageProducts.find((product) => product.id === selectedProductId) || pageProducts[0] || null
+  const product = selectedProduct
+  const selectedDraft = selectedProduct
+    ? drafts[selectedProduct.id] || makeAdminProductDraft(selectedProduct)
+    : null
+  const persistedVariants = selectedProduct ? getProductVariants(selectedProduct) : []
+  const variants = selectedDraft?.variants || persistedVariants
+  const parentUnits = (selectedProduct?.purchase_units || []).filter((unit) => unit.variant_id == null)
+  const hasUnsavedVarieties = variants.some((variant) => !variant.id)
+  const visibleVariants = variants.filter((variant) => (
+    varietyStatusFilter === 'all'
+    || (varietyStatusFilter === 'active' && !variant.is_archived)
+    || (varietyStatusFilter === 'archived' && variant.is_archived)
+  ))
+  const productIsArchived = Boolean(selectedProduct?.is_archived)
+  const saving = selectedProduct && savingProductId === selectedProduct.id
+  const productFeedback = selectedProduct ? feedback[selectedProduct.id] : null
+  const totalSavedVarieties = persistedVariants.length
+  const start = filteredProducts.length ? currentPage * pageSize + 1 : 0
+  const end = Math.min((currentPage + 1) * pageSize, filteredProducts.length)
+
+  const selectProduct = (product) => {
+    setSelectedProductId(product.id)
+    setSelectedTab('varieties')
+    setVarietyStatusFilter('active')
+    setExpandedVarietyKey('')
+    setEditingVarietyKey('')
+  }
+
+  const updateSelectedVariants = (nextVariants) => {
+    if (!selectedProduct) return
+    updateDraft(selectedProduct.id, {
+      variants: nextVariants.map((variant, sortOrder) => ({ ...variant, sort_order: sortOrder })),
+      hasVarieties: true,
+    })
+  }
+
+  const updateOneVariant = (index, changes) => {
+    updateSelectedVariants(updateProductVariantDraft(variants, index, changes))
+  }
+
+  const addVariety = () => {
+    if (!selectedProduct || productIsArchived || saving) return
+    const nextVariants = appendProductVariantDraft(
+    variants,
+    persistedVariants.length === 0 ? parentUnits : [],
+    )
+    updateSelectedVariants(nextVariants)
+    const newKey = `draft-${nextVariants.length - 1}`
+    setVarietyStatusFilter('all')
+    setExpandedVarietyKey(newKey)
+    setEditingVarietyKey(newKey)
+  }
+
+  const cancelVarietyDraft = (index) => {
+    if (!selectedProduct) return
+    const nextVariants = removeProductVariantDraft(variants, index)
+    updateDraft(selectedProduct.id, {
+      variants: nextVariants,
+      hasVarieties: persistedVariants.length > 0 || nextVariants.length > 0,
+    })
+    setExpandedVarietyKey('')
+    setEditingVarietyKey('')
+  }
+
+  const archiveOrRestoreVariety = async (index, isArchived) => {
+    const message = isArchived ? t.adminConfirmArchiveVariety : t.adminConfirmRestoreVariety
+    if (!window.confirm(message)) return
+
+    const nextVariants = updateProductVariantDraft(variants, index, { is_archived: isArchived })
+    const nextDraft = { ...selectedDraft, variants: nextVariants, hasVarieties: true }
+    updateDraft(selectedProduct.id, { variants: nextVariants, hasVarieties: true })
+    const saved = await saveProduct(selectedProduct, nextDraft)
+    if (saved) {
+      setEditingVarietyKey('')
+      setExpandedVarietyKey('')
+      setVarietyStatusFilter(isArchived ? 'archived' : 'active')
+    }
+  }
+
+  const saveVariety = async (index) => {
+    if (!selectedProduct) return
+    try {
+      await saveSingleVariant(selectedProduct, variants[index], true)
+      setEditingVarietyKey('')
+    } catch {
+      // The save callback records the failure for the selected product.
+    }
+  }
+
+  const saveParentUnits = (units) => saveParentPurchaseUnits(selectedProduct, units)
+  const saveVariantUnits = (variant, units) => saveSingleVariant(selectedProduct, {
+    ...variant,
+    purchase_units: units,
+  }).then((savedVariant) => savedVariant.purchase_units || [])
+
+  const updateUnitInVariety = (variantIndex, units) => {
+    updateOneVariant(variantIndex, {
+      purchase_units: units.map((unit, unitOrder) => ({ ...unit, sort_order: unitOrder })),
+    })
+  }
+
+  const confirmProductArchiveChange = (isArchived) => {
+    if (!selectedProduct) return
+    const message = isArchived ? t.adminConfirmArchive : t.adminConfirmRestore
+    if (window.confirm(message)) void setProductArchived(selectedProduct, isArchived)
+  }
+
+  const openProductEditor = () => {
+    if (!selectedProduct) return
+    setProductEditDraft({
+      nameEn: selectedProduct.name_en || '',
+      nameHi: selectedProduct.name_hi || '',
+      category: selectedProduct.category || '',
+      imageFile: null,
+      isAvailable: Boolean(selectedProduct.is_available),
+    })
+    setProductEditorOpen(true)
+  }
+
+  const closeProductEditor = () => {
+    if (saving) return
+    setProductEditorOpen(false)
+    setProductEditDraft(null)
+  }
+
+  const submitProductEditor = async (event) => {
+    event.preventDefault()
+    if (!selectedProduct || !productEditDraft) return
+    const saved = await saveProductDetails(selectedProduct, productEditDraft)
+    if (saved) {
+      setProductEditorOpen(false)
+      setProductEditDraft(null)
+    }
+  }
+
+  return (
+    <section className="admin-products-workspace" aria-label={t.adminProductsNavigation}>
+      <aside className="admin-products-list-panel">
+        <div className="admin-products-filters">
+          <label className="admin-product-search-field">
+            <span className="visually-hidden">{t.adminSearchProducts}</span>
+            <input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setPage(0) }} placeholder={t.adminSearchProducts} />
+          </label>
+          <label>{t.adminFilterCategory}
+            <select value={categoryFilter} onChange={(event) => { setCategoryFilter(event.target.value); setPage(0) }}>
+              <option value="all">{t.adminFilterAll}</option>
+              {categories.map((category) => <option key={category} value={category}>{getAdminCategoryLabel(category, t)}</option>)}
+            </select>
+          </label>
+          <label>{t.adminStatusFilter}
+            <select value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value); setPage(0) }}>
+              <option value="active">{t.adminStatusActive}</option>
+              <option value="archived">{t.adminStatusArchived}</option>
+              <option value="all">{t.adminStatusAll}</option>
+            </select>
+          </label>
+        </div>
+        <div className="admin-products-list" aria-label={t.adminProductsNavigation}>
+          {pageProducts.map((product) => {
+            const productVariants = getProductVariants(product)
+            const selected = selectedProduct?.id === product.id
+            return (
+              <button
+                className={`admin-product-list-item${selected ? ' selected' : ''}`}
+                type="button"
+                key={product.id}
+                aria-pressed={selected}
+                onClick={() => selectProduct(product)}
+              >
+                <ProductImage product={product} imageClassName="admin-product-list-image" placeholderClassName="admin-product-list-image" language={language} />
+                <span className="admin-product-list-copy">
+                  <strong>{product.name_en || product.name_hi}</strong>
+                  {product.name_en && product.name_hi && <span>{product.name_hi}</span>}
+                  <small>{t.adminVarietyCount.replace('{count}', String(productVariants.length))}</small>
+                </span>
+                <span className={`admin-status-pill${product.is_archived || !product.is_available ? ' inactive' : ''}`}>
+                  {product.is_archived ? t.adminArchivedStatus : product.is_available ? t.adminStatusActive : t.adminUnavailable}
+                </span>
+              </button>
+            )
+          })}
+          {!pageProducts.length && <p className="admin-list-empty">{filteredProducts.length ? t.adminNoFilterResults : t.adminNoProducts}</p>}
+        </div>
+        <div className="admin-products-pagination">
+          <span>{t.adminShowingProducts.replace('{start}', String(start)).replace('{end}', String(end)).replace('{total}', String(filteredProducts.length))}</span>
+          <button type="button" aria-label={t.adminPreviousPage} onClick={() => setPage((value) => Math.max(0, value - 1))} disabled={currentPage === 0}>‹</button>
+          <strong>{currentPage + 1}</strong>
+          <button type="button" aria-label={t.adminNextPage} onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))} disabled={currentPage >= pageCount - 1}>›</button>
+        </div>
+      </aside>
+
+      {selectedProduct ? (
+        <article className="admin-product-detail-panel">
+          <header className="admin-product-detail-heading">
+            <ProductImage product={selectedProduct} imageClassName="admin-product-detail-image" placeholderClassName="admin-product-detail-image" language={language} />
+            <div className="admin-product-detail-title">
+              <h2>{selectedProduct.name_en || selectedProduct.name_hi} / {selectedProduct.name_hi || selectedProduct.name_en}</h2>
+              <p>{t.adminCategory}: {selectedProduct.category || '—'}</p>
+              <span className={`admin-status-pill${productIsArchived || !selectedProduct.is_available ? ' inactive' : ''}`}>
+                {productIsArchived ? t.adminArchivedStatus : selectedProduct.is_available ? t.adminStatusActive : t.adminUnavailable}
+              </span>
+            </div>
+            <div className="admin-product-detail-actions">
+              <button className="secondary-button" type="button" onClick={openProductEditor} disabled={productIsArchived || saving}>
+                {t.adminEditProduct}
+              </button>
+              <button className={productIsArchived ? 'secondary-button' : 'text-button danger-button'} type="button" onClick={() => confirmProductArchiveChange(!productIsArchived)} disabled={saving}>
+                {productIsArchived ? t.adminRestoreProduct : t.adminArchiveProduct}
+              </button>
+            </div>
+          </header>
+
+          <div className="admin-product-tabs" role="tablist" aria-label={t.adminProductDetails}>
+            {[
+              ['varieties', t.adminTabVarieties],
+              ['details', t.adminTabDetails],
+              ['images', t.adminTabImages],
+            ].map(([tab, label]) => (
+              <button key={tab} type="button" role="tab" aria-selected={selectedTab === tab} onClick={() => setSelectedTab(tab)}>
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {selectedTab === 'varieties' && (
+            <section className="admin-product-tab-content" role="tabpanel">
+              <div className="admin-varieties-heading">
+                <div>
+                  <h3>{t.adminProductVarieties} ({t.adminVarietyCount.replace('{count}', String(totalSavedVarieties))})</h3>
+                  <p>{t.adminVarietiesOptional}</p>
+                </div>
+                <button className="primary-button" type="button" onClick={addVariety} disabled={productIsArchived || saving || (!persistedVariants.length && hasUnsavedVarieties)}>
+                  + {t.adminAddVariety}
+                </button>
+              </div>
+              {persistedVariants.length === 0 && <div className="admin-simple-product-note">
+                  <p>{t.adminProductTypeSimple}</p>
+                  {!parentUnits.length && hasUnsavedVarieties && <p>{t.adminSaveVarietiesOneAtATime}</p>}
+                </div>}
+              {variants.length > 0 && <>
+                  <label className="admin-variety-status-filter">{t.adminStatusFilter}
+                    <select value={varietyStatusFilter} onChange={(event) => setVarietyStatusFilter(event.target.value)}>
+                      <option value="active">{t.adminStatusActive}</option>
+                      <option value="archived">{t.adminStatusArchived}</option>
+                      <option value="all">{t.adminStatusAll}</option>
+                    </select>
+                  </label>
+                  <div className="admin-detail-variety-list">
+                    {visibleVariants.map((variant) => {
+                      const index = variants.indexOf(variant)
+                      const variantKey = variant.id || `draft-${index}`
+                      const expanded = expandedVarietyKey === variantKey
+                      const editing = editingVarietyKey === variantKey
+                      const units = variant.purchase_units || []
+                      return (
+                        <article className={`admin-detail-variety${variant.is_archived ? ' archived' : ''}`} key={variantKey}>
+                          <div className="admin-detail-variety-header">
+                            <ProductImage product={selectedProduct} imageClassName="admin-detail-variety-image" placeholderClassName="admin-detail-variety-image" language={language} />
+                            <div className="admin-detail-variety-name">
+                              <strong>{variant.name_en || t.adminVariety}</strong>
+                              <span>{variant.name_hi || '—'}</span>
+                            </div>
+                            <label className="admin-availability-switch">
+                              <span className="visually-hidden">{t.adminVarietyAvailable}: {variant.name_en}</span>
+                              <input type="checkbox" checked={Boolean(variant.is_available)} onChange={(event) => updateOneVariant(index, { is_available: event.target.checked })} disabled={saving || productIsArchived || Boolean(variant.is_archived)} />
+                            </label>
+                            <button className="secondary-button admin-variety-edit-button" type="button" onClick={() => {
+                              setExpandedVarietyKey(variantKey)
+                              setEditingVarietyKey(editing ? '' : variantKey)
+                            }} disabled={saving || productIsArchived}>
+                              {editing ? t.cancel : t.adminEditVariety}
+                            </button>
+                            <details className="admin-variety-actions-menu">
+                              <summary aria-label={`${t.adminStatusColumn}: ${variant.name_en}`}>⋮</summary>
+                              {!variant.id && <button type="button" onClick={() => cancelVarietyDraft(index)} disabled={saving}>{t.adminRemoveUnsavedVariety}</button>}
+                              {variant.id && <button type="button" onClick={() => void archiveOrRestoreVariety(index, !variant.is_archived)} disabled={saving || productIsArchived}>
+                                {variant.is_archived ? t.adminRestoreVariety : t.adminArchiveVariety}
+                              </button>}
+                            </details>
+                            <button className="admin-variety-expand-button" type="button" aria-expanded={expanded} aria-label={`${expanded ? t.adminCollapseVariety : t.adminExpandVariety}: ${variant.name_en}`} onClick={() => setExpandedVarietyKey(expanded ? '' : variantKey)}>
+                              {expanded ? '⌃' : '⌄'}
+                            </button>
+                          </div>
+                          {expanded && <div className="admin-detail-variety-expanded">
+                            {editing && <p className="admin-variety-schema-note">{t.adminVarietyMetadataUnsupported}</p>}
+                            {editing && <div className="admin-variety-name-fields">
+                              <label>{t.adminNameEnglish}<input maxLength="100" value={variant.name_en || ''} onChange={(event) => updateOneVariant(index, { name_en: event.target.value })} disabled={saving || productIsArchived} /></label>
+                              <label>{t.adminNameHindi}<input maxLength="100" value={variant.name_hi || ''} onChange={(event) => updateOneVariant(index, { name_hi: event.target.value })} disabled={saving || productIsArchived} /></label>
+                            </div>}
+                            {editing && !variant.id
+                              ? <AdminVariantPurchaseUnitEditor units={units} disabled={saving || productIsArchived} t={t} onChange={(nextUnits) => updateUnitInVariety(index, nextUnits)} />
+                              : !variant.id
+                                ? <table className="admin-variety-purchase-table">
+                                <thead><tr><th>{t.adminPurchaseUnitColumn}</th><th>{t.adminPriceColumn}</th><th>{t.adminStatusColumn}</th></tr></thead>
+                                <tbody>{units.map((unit) => <tr key={unit.id || `${unit.unit_name}-${unit.sort_order}`}>
+                                  <td>{unit.unit_name}</td>
+                                  <td>{formatPrice(unit.price, language)} / {unit.unit_name}</td>
+                                  <td><span className={`admin-status-pill${unit.is_active ? '' : ' inactive'}`}>{unit.is_active ? t.adminStatusActive : t.adminUnitInactive}</span></td>
+                                </tr>)}</tbody>
+                                </table>
+                                : <AdminManagePricesAndUnits
+                                  key={`${selectedProduct.id}-${variant.id}`}
+                                  units={units}
+                                  disabled={saving || productIsArchived || Boolean(variant.is_archived)}
+                                  language={language}
+                                  t={t}
+                                  onSave={(nextUnits) => saveVariantUnits(variant, nextUnits)}
+                                />}
+                            {editing && <div className="admin-detail-variety-footer">
+                              <label className="checkbox-label"><input type="checkbox" checked={Boolean(variant.is_available)} onChange={(event) => updateOneVariant(index, { is_available: event.target.checked })} disabled={saving || productIsArchived || Boolean(variant.is_archived)} />{t.adminVarietyAvailable}</label>
+                              {!variant.id && <button className="text-button" type="button" onClick={() => cancelVarietyDraft(index)} disabled={saving}>{t.adminCancelVariety}</button>}
+                              <button
+                                className="primary-button"
+                                type="button"
+                                onClick={() => void saveVariety(index)}
+                                disabled={saving || productIsArchived}
+                              >{saving ? t.adminSaving : variant.id ? t.adminSaveVariety : t.adminSave}</button>
+                            </div>}
+                          </div>}
+                        </article>
+                      )
+                    })}
+                    {!visibleVariants.length && <p className="admin-list-empty">{t.adminNoVarietiesForFilter}</p>}
+                  </div>
+                </>}
+              {productFeedback && <p className={`auth-feedback ${productFeedback.type}`} role={productFeedback.type === 'error' ? 'alert' : 'status'}>{productFeedback.message}</p>}
+              {Object.prototype.hasOwnProperty.call(pendingAvailability, selectedProduct.id) && <>
+                <span className="visually-hidden">{productFeedback?.type === 'error' ? productFeedback.message : t.adminPartialSave}</span>
+                <button className="secondary-button" type="button" onClick={() => retryAvailabilitySave(product)} disabled={saving}>{t.adminRetryAvailability}</button>
+              </>}
+            </section>
+          )}
+
+          {selectedTab === 'details' && selectedDraft && <section className="admin-product-tab-content" role="tabpanel">
+            <div className="admin-product-details-grid">
+              <div><span>{t.adminNameEnglish}</span><strong>{selectedProduct.name_en || '—'}</strong></div>
+              <div><span>{t.adminNameHindi}</span><strong>{selectedProduct.name_hi || '—'}</strong></div>
+              <div><span>{t.adminCategory}</span><strong>{selectedProduct.category || '—'}</strong></div>
+              <div><span>{t.adminAvailability}</span><strong>{selectedProduct.is_available ? t.adminStatusActive : t.adminUnavailable}</strong></div>
+            </div>
+            <p className="notice-line">{t.adminDetailsEditHint}</p>
+            {persistedVariants.length > 0
+              ? <p className="notice-line">{t.adminParentUnitsRemainLabel}</p>
+              : <AdminManagePricesAndUnits
+                key={`${selectedProduct.id}-parent-units`}
+                units={parentUnits}
+                disabled={saving || productIsArchived}
+                language={language}
+                t={t}
+                onSave={saveParentUnits}
+              />}
+            {productFeedback && <p className={`auth-feedback ${productFeedback.type}`} role={productFeedback.type === 'error' ? 'alert' : 'status'}>{productFeedback.message}</p>}
+          </section>}
+
+          {selectedTab === 'images' && <section className="admin-product-tab-content" role="tabpanel">
+            {selectedProduct.image_url
+              ? <ProductImage product={selectedProduct} imageClassName="admin-product-gallery-image" placeholderClassName="admin-product-gallery-image" language={language} />
+              : <p className="admin-list-empty">{t.adminProductImageUnavailable}</p>}
+          </section>}
+          {productEditorOpen && productEditDraft && <div className="admin-product-modal-backdrop" onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeProductEditor()
+          }}>
+            <form className="admin-product-edit-modal" role="dialog" aria-modal="true" aria-labelledby="admin-product-edit-title" onSubmit={submitProductEditor}>
+              <div className="admin-product-modal-heading">
+                <div><p className="section-kicker">{t.adminProductsNavigation}</p><h2 id="admin-product-edit-title">{t.adminEditProduct}</h2></div>
+                <button className="admin-modal-close" type="button" aria-label={t.cancel} onClick={closeProductEditor} disabled={saving}>×</button>
+              </div>
+              <div className="admin-product-edit-fields">
+                <label>{t.adminNameEnglish}<input autoFocus maxLength="200" value={productEditDraft.nameEn} onChange={(event) => setProductEditDraft((current) => ({ ...current, nameEn: event.target.value }))} required disabled={saving} /></label>
+                <label>{t.adminNameHindi}<input maxLength="200" value={productEditDraft.nameHi} onChange={(event) => setProductEditDraft((current) => ({ ...current, nameHi: event.target.value }))} required disabled={saving} /></label>
+                <label>{t.adminCategory}
+                  <select value={productEditDraft.category} onChange={(event) => setProductEditDraft((current) => ({ ...current, category: event.target.value }))} required disabled={saving}>
+                    {!editableCategories.some(({ value }) => value === productEditDraft.category) && <option value={productEditDraft.category}>{productEditDraft.category}</option>}
+                    <option value="">{t.adminSelectCategory}</option>
+                    {editableCategories.map((category) => <option key={category.value} value={category.value}>{category.label}</option>)}
+                  </select>
+                </label>
+                <label className="admin-product-edit-image">{t.adminProductImage}
+                  <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => setProductEditDraft((current) => ({ ...current, imageFile: event.target.files?.[0] || null }))} disabled={saving} />
+                  <span className="notice-line">{productEditDraft.imageFile?.name || (selectedProduct.image_url ? t.adminReplaceImageHint : t.adminOptionalImage)}</span>
+                  {selectedProduct.image_url && <ProductImage product={selectedProduct} imageClassName="admin-product-edit-image-preview" placeholderClassName="admin-product-edit-image-preview" language={language} />}
+                </label>
+                <label className="checkbox-label admin-product-edit-availability"><input type="checkbox" checked={productEditDraft.isAvailable} onChange={(event) => setProductEditDraft((current) => ({ ...current, isAvailable: event.target.checked }))} disabled={saving} />{t.adminAvailable}</label>
+              </div>
+              {productFeedback && <p className={`auth-feedback ${productFeedback.type}`} role={productFeedback.type === 'error' ? 'alert' : 'status'}>{productFeedback.message}</p>}
+              <div className="admin-product-modal-actions">
+                <button className="secondary-button" type="button" onClick={closeProductEditor} disabled={saving}>{t.cancel}</button>
+                <button className="primary-button" type="submit" disabled={saving}>{saving ? t.adminSaving : t.adminSave}</button>
+              </div>
+            </form>
+          </div>}
+        </article>
+      ) : <div className="admin-product-detail-panel admin-product-detail-empty"><p>{t.adminNoFilterResults}</p></div>}
+    </section>
   )
 }
 
@@ -2907,6 +3699,183 @@ function AdminPurchaseUnitEditor({ units, disabled, t, onChange }) {
         {!unit.id && <button type="button" title={t.adminRemoveNewUnit} aria-label={`${t.adminRemoveNewUnit}: ${unit.unit_name || index + 1}`} onClick={() => onChange(units.filter((_, unitIndex) => unitIndex !== index))} disabled={disabled}>×</button>}
       </div>
     </div>)}
+    <button className="secondary-button admin-add-unit" type="button" onClick={addUnit} disabled={disabled}>{t.adminAddUnit}</button>
+  </div>
+}
+
+function AdminManagePricesAndUnits({ units, disabled, language, t, onSave }) {
+  const [unitDrafts, setUnitDrafts] = useState(() => units.map((unit) => ({
+    ...unit,
+    currentPrice: unit.price,
+    price: String(unit.price ?? ''),
+  })))
+  const [saving, setSaving] = useState(false)
+  const [feedback, setFeedback] = useState(null)
+
+  const updateUnit = (index, changes) => {
+    setUnitDrafts((current) => current.map((unit, unitIndex) => (
+      unitIndex === index ? { ...unit, ...changes } : unit
+    )))
+    setFeedback(null)
+  }
+
+  const submit = async () => {
+    const validation = validatePurchaseUnitDrafts(unitDrafts)
+    if (validation.error) {
+      const message = validation.error.includes('price')
+        ? t.adminInvalidVarietyPrice
+        : validation.error.includes('active')
+          ? t.adminVarietyActiveUnitRequired
+          : t.adminInvalidPurchaseUnits
+      setFeedback({ type: 'error', message })
+      return
+    }
+
+    setSaving(true)
+    setFeedback(null)
+    try {
+      const savedUnits = await onSave(unitDrafts)
+      setUnitDrafts(savedUnits.map((unit) => ({
+        ...unit,
+        currentPrice: unit.price,
+        price: String(unit.price ?? ''),
+      })))
+      setFeedback({ type: 'success', message: t.adminPriceSaveSuccess })
+    } catch (error) {
+      setFeedback({ type: 'error', message: `${t.adminPriceSaveError}${error?.message ? ` ${error.message}` : ''}` })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <section className="admin-manage-prices">
+    <div className="admin-manage-prices-heading">
+      <div><h3>{t.adminManagePricesUnits}</h3><p>{t.adminUnitPrices}</p></div>
+      <button className="secondary-button" type="button" onClick={() => {
+        setUnitDrafts((current) => [...current, {
+          id: null,
+          unit_name: 'kg',
+          price: '',
+          currentPrice: null,
+          is_active: true,
+          sort_order: current.length,
+        }])
+        setFeedback(null)
+      }} disabled={disabled || saving}>{t.adminAddUnit}</button>
+    </div>
+    {unitDrafts.map((unit, index) => (
+      <div className={`admin-manage-price-row${unit.is_active ? '' : ' inactive'}`} key={unit.id || `new-price-unit-${index}`}>
+        <div className="admin-manage-price-unit">
+          <label>{t.adminUnitName}<input type="text" maxLength="40" value={unit.unit_name || ''} onChange={(event) => updateUnit(index, { unit_name: event.target.value })} disabled={disabled || saving} required /></label>
+          {unit.id && <small>{t.adminCurrentPrice}: {formatPrice(unit.currentPrice, language)}</small>}
+        </div>
+        <label>{t.adminIndependentPrice}<input type="number" min="0.01" max="10000000" step="0.01" value={unit.price ?? ''} onChange={(event) => updateUnit(index, { price: event.target.value })} disabled={disabled || saving} required /></label>
+        <label className="checkbox-label admin-manage-price-active"><input type="checkbox" checked={Boolean(unit.is_active)} onChange={(event) => updateUnit(index, { is_active: event.target.checked })} disabled={disabled || saving} />{t.adminUnitActive}</label>
+        {!unit.id && <button className="text-button danger-button" type="button" onClick={() => {
+          setUnitDrafts((current) => current.filter((_, unitIndex) => unitIndex !== index))
+          setFeedback(null)
+        }} disabled={disabled || saving}>{t.adminRemoveNewUnit}</button>}
+      </div>
+    ))}
+    {feedback && <p className={`auth-feedback ${feedback.type}`} role={feedback.type === 'error' ? 'alert' : 'status'}>{feedback.message}</p>}
+    <button className="primary-button admin-price-save" type="button" onClick={() => void submit()} disabled={disabled || saving}>{saving ? t.adminSaving : t.adminSavePrices}</button>
+  </section>
+}
+
+function AdminProductVarietiesEditor({ language = 'en', enabled, variants, disabled, disableToggle = false, t, parentUnits = [], onEnabledChange, onChange }) {
+  const validation = validateProductVariantDrafts(variants)
+  const errorCopy = {
+    missingNames: t.adminMissingVarietyNames,
+    duplicateVarieties: t.adminDuplicateVarieties,
+    missingUnits: t.adminVarietyUnitsRequired,
+    invalidUnitName: t.adminInvalidVarietyUnit,
+    duplicateUnits: t.adminDuplicateVarietyUnits,
+    invalidPrice: t.adminInvalidVarietyPrice,
+    noActiveUnit: t.adminVarietyActiveUnitRequired,
+  }
+  const updateVariant = (index, changes) => onChange(updateProductVariantDraft(variants, index, changes))
+  const updateVariantUnits = (index, units) => updateVariant(index, {
+    purchase_units: units.map((unit, unitOrder) => ({ ...unit, sort_order: unitOrder })),
+  })
+  const addVariant = () => onChange([...variants, createProductVariantDraft(variants.length)])
+  const moveVariant = (index, direction) => {
+    onChange(moveProductVariantDraft(variants, index, direction))
+  }
+
+  return <section className="admin-varieties-editor">
+    <h3>{t.adminProductVarieties}</h3>
+    <label className="checkbox-label">
+      <input type="checkbox" checked={enabled} disabled={disabled || disableToggle} onChange={(event) => onEnabledChange(event.target.checked)} />
+      {t.adminEnableVarieties}
+    </label>
+    <p className="notice-line">{t.adminVarietiesOptional}</p>
+    {enabled && <>
+      {variants.length === 0
+        ? <p className="notice-line">{t.adminNoVarieties}</p>
+        : <div className="admin-variety-draft-list">
+          {variants.map((variant, index) => <article className={`admin-variety-draft${variant.is_archived ? ' archived' : ''}`} key={variant.id || `draft-variety-${index}`}>
+            <div className="admin-variety-draft-heading">
+              <h4>{variant.id ? `${t.adminVariety} ${index + 1}` : t.adminNewVarietyDraft}</h4>
+              <div className="admin-unit-order-controls">
+                <button type="button" aria-label={`${t.adminMoveVarietyUp}: ${variant.name_en || index + 1}`} onClick={() => moveVariant(index, -1)} disabled={disabled || index === 0}>↑</button>
+                <button type="button" aria-label={`${t.adminMoveVarietyDown}: ${variant.name_en || index + 1}`} onClick={() => moveVariant(index, 1)} disabled={disabled || index === variants.length - 1}>↓</button>
+              </div>
+            </div>
+            <div className="admin-create-grid">
+              <label>{t.adminNameEnglish}<input maxLength="100" value={variant.name_en || ''} onChange={(event) => updateVariant(index, { name_en: event.target.value })} disabled={disabled} /></label>
+              <label>{t.adminNameHindi}<input maxLength="100" value={variant.name_hi || ''} onChange={(event) => updateVariant(index, { name_hi: event.target.value })} disabled={disabled} /></label>
+            </div>
+            <label className="checkbox-label">
+              <input type="checkbox" checked={Boolean(variant.is_available)} onChange={(event) => updateVariant(index, { is_available: event.target.checked })} disabled={disabled} />
+              {t.adminVarietyAvailable}
+            </label>
+            <AdminVariantPurchaseUnitEditor
+              units={variant.purchase_units || []}
+              disabled={disabled}
+              t={t}
+              onChange={(units) => updateVariantUnits(index, units)}
+            />
+            <div className="admin-variety-actions">
+              <button className={variant.is_archived ? 'secondary-button' : 'text-button danger-button'} type="button" onClick={() => updateVariant(index, { is_archived: !variant.is_archived })} disabled={disabled}>
+                {variant.is_archived ? t.adminRestoreVariety : t.adminArchiveVariety}
+              </button>
+              <button className="text-button danger-button" type="button" onClick={() => onChange(removeProductVariantDraft(variants, index))} disabled={disabled}>
+                {t.adminRemoveVariety}
+              </button>
+            </div>
+          </article>)}
+        </div>}
+      {validation.error && variants.length > 0 && <p className="auth-feedback error" role="alert">{errorCopy[validation.error] || t.adminInvalidVarietyPrice}</p>}
+      <button className="secondary-button admin-add-unit" type="button" onClick={addVariant} disabled={disabled}>{t.adminAddVariety}</button>
+    </>}
+  </section>
+}
+
+function AdminVariantPurchaseUnitEditor({ units, disabled, t, onChange }) {
+  const choices = ['kg', 'crate', 'dozen', 'packet', 'katta', 'bag', 'box', 'piece']
+  const updateUnit = (index, changes) => onChange(units.map((unit, unitIndex) => (
+    unitIndex === index ? { ...unit, ...changes } : unit
+  )))
+  const addUnit = () => onChange([...units, { id: null, unit_name: 'kg', price: '', is_active: true }])
+
+  return <div className="admin-unit-editor admin-variety-unit-editor">
+    <h5>{t.adminUnitPrices}</h5>
+    {units.map((unit, index) => {
+      const isStandardUnit = choices.includes(String(unit.unit_name || '').toLowerCase())
+      return <div className={`admin-unit-row${unit.is_active ? '' : ' inactive'}`} key={unit.id || `variety-unit-${index}`}>
+        <label>{t.adminUnitName}
+          <select value={isStandardUnit ? String(unit.unit_name).toLowerCase() : 'custom'} onChange={(event) => updateUnit(index, { unit_name: event.target.value === 'custom' ? '' : event.target.value })} disabled={disabled}>
+            <option value="">{t.adminChooseUnit}</option>
+            {choices.map((choice) => <option value={choice} key={choice}>{choice}</option>)}
+            <option value="custom">{t.adminCustomUnit}</option>
+          </select>
+          {!isStandardUnit && <input type="text" maxLength="40" value={unit.unit_name || ''} onChange={(event) => updateUnit(index, { unit_name: event.target.value })} disabled={disabled} aria-label={t.adminCustomUnit} />}
+        </label>
+        <label>{t.adminIndependentPrice}<input type="number" min="0.01" max="10000000" step="0.01" value={unit.price ?? ''} onChange={(event) => updateUnit(index, { price: event.target.value })} disabled={disabled} /></label>
+        <label className="checkbox-label admin-unit-active"><input type="checkbox" checked={Boolean(unit.is_active)} onChange={(event) => updateUnit(index, { is_active: event.target.checked })} disabled={disabled} />{t.adminUnitActive}</label>
+        <button className="text-button danger-button" type="button" onClick={() => onChange(units.filter((_, unitIndex) => unitIndex !== index))} disabled={disabled}>{t.adminRemoveNewUnit}</button>
+      </div>
+    })}
     <button className="secondary-button admin-add-unit" type="button" onClick={addUnit} disabled={disabled}>{t.adminAddUnit}</button>
   </div>
 }
@@ -3040,14 +4009,15 @@ function AdminOrders({ language, t }) {
       for (const item of itemsByOrder[order.id] || []) {
         const unit = String(item.product_unit || '').trim()
         const productName = item.product_name || t.adminUnknownProduct
-        const productKey = item.product_id || `${productName}:${unit}`
+        const variantName = item.variant_name ? ` · ${item.variant_name}` : ''
+        const productKey = `${item.product_id || productName}:${item.variant_id || ''}`
         const key = `${productKey}:${unit.toLowerCase()}`
         const quantity = Number(item.quantity)
         if (!Number.isFinite(quantity)) continue
 
         const current = totals.get(key) || {
           productId: item.product_id,
-          productName,
+          productName: `${productName}${variantName}`,
           unit,
           quantityMilliUnits: 0,
         }
@@ -3172,7 +4142,7 @@ function AdminOrders({ language, t }) {
                       {itemsLoading && <p className="notice-line">{t.adminOrdersLoading}</p>}
                       {selectedItems?.map((item, index) => (
                         <div className="admin-order-item" key={`${item.product_id || item.product_name}-${index}`}>
-                          <span>{item.product_name}</span>
+                          <span>{item.product_name}{item.variant_name ? ` · ${item.variant_name}` : ''}</span>
                           <span>{formatQuantity(Number(item.quantity))} {getProductUnit(item.product_unit, language, t)}</span>
                           <span>{t.adminOrderUnitPrice}: {formatPrice(item.unit_price, language)} / {getProductUnit(item.product_unit, language, t)}</span>
                           <strong>{t.adminOrderLineTotal}: {formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong>
@@ -3455,11 +4425,13 @@ function AdminDashboard({ products, t }) {
   )
 }
 
-function AdminCreateProductForm({ t, onCreated }) {
-  const createEmptyDraft = () => ({ nameEn: '', nameHi: '', category: '', units: [{ unit_name: 'kg', price: '', is_active: true }], isAvailable: true, imageFile: null })
+function AdminCreateProductForm({ language, t, onCreated }) {
+  const createEmptyDraft = () => ({ nameEn: '', nameHi: '', category: '', units: [{ unit_name: 'kg', price: '', is_active: true }], isAvailable: true, imageFile: null, hasVarieties: false, variants: [] })
   const [draft, setDraft] = useState(createEmptyDraft)
   const [creating, setCreating] = useState(false)
   const [feedback, setFeedback] = useState(null)
+  const [creationRequestId, setCreationRequestId] = useState(() => crypto.randomUUID())
+  const uploadedImagePathRef = useRef(null)
   const categories = [
     { value: 'Vegetables', label: t.vegetables },
     { value: 'Fruits', label: t.fruits },
@@ -3469,7 +4441,13 @@ function AdminCreateProductForm({ t, onCreated }) {
     { value: 'Seasonal', label: t.adminCategorySeasonal },
   ]
   const updateField = (field, value) => {
-    setDraft((current) => ({ ...current, [field]: value }))
+    setCreationRequestId(crypto.randomUUID())
+    if (field === 'imageFile') uploadedImagePathRef.current = null
+    setDraft((current) => ({
+      ...current,
+      [field]: value,
+      ...(field === 'hasVarieties' && !value ? { variants: [] } : {}),
+    }))
     setFeedback(null)
   }
 
@@ -3489,24 +4467,58 @@ function AdminCreateProductForm({ t, onCreated }) {
       setFeedback({ type: 'error', message: t.adminImageSizeError })
       return
     }
+    if (draft.hasVarieties) {
+      const validation = validateProductVariantDrafts(draft.variants)
+      const errorCopy = {
+        missingNames: t.adminMissingVarietyNames,
+        duplicateVarieties: t.adminDuplicateVarieties,
+        missingUnits: t.adminVarietyUnitsRequired,
+        invalidUnitName: t.adminInvalidVarietyUnit,
+        duplicateUnits: t.adminDuplicateVarietyUnits,
+        invalidPrice: t.adminInvalidVarietyPrice,
+        noActiveUnit: t.adminVarietyActiveUnitRequired,
+      }
+      if (draft.variants.length === 0) {
+        setFeedback({ type: 'error', message: t.adminVarietiesRequired })
+        return
+      }
+      if (validation.error) {
+        setFeedback({
+          type: 'error',
+          message: errorCopy[validation.error] || t.adminInvalidVarietyPrice,
+        })
+        return
+      }
+    }
 
     setCreating(true)
     let uploadedPath = null
     try {
       if (draft.imageFile) {
-        uploadedPath = await uploadProductImage(draft.imageFile)
+        if (!uploadedImagePathRef.current) {
+          uploadedImagePathRef.current = await uploadProductImage(draft.imageFile)
+        }
+        uploadedPath = uploadedImagePathRef.current
       }
-      const product = await createAdminProduct({
+      const productInput = {
         nameEn: draft.nameEn,
         nameHi: draft.nameHi,
         category: draft.category,
-        units: draft.units,
         imagePath: uploadedPath,
         isAvailable: draft.isAvailable,
-      })
+      }
+      const product = draft.hasVarieties
+        ? await createAdminProductWithVariants({
+          ...productInput,
+          variants: draft.variants,
+          requestId: creationRequestId,
+        })
+        : await createAdminProduct({ ...productInput, units: draft.units })
       if (!product?.id) throw new Error(t.adminProductResponseError)
       onCreated(product)
       setDraft(createEmptyDraft())
+      setCreationRequestId(crypto.randomUUID())
+      uploadedImagePathRef.current = null
       setFeedback({ type: 'success', message: t.adminProductAdded })
     } catch (error) {
       let detail = error?.message || t.adminCreateError
@@ -3516,10 +4528,18 @@ function AdminCreateProductForm({ t, onCreated }) {
           if (committedProduct) {
             onCreated(committedProduct)
             setDraft(createEmptyDraft())
+            setCreationRequestId(crypto.randomUUID())
+            uploadedImagePathRef.current = null
             setFeedback({ type: 'success', message: t.adminProductAdded })
             return
           }
-          detail = `${detail} ${t.adminImagePreservedForReview}`
+          try {
+            await removeUploadedProductImage(uploadedPath)
+            uploadedImagePathRef.current = null
+            setCreationRequestId(crypto.randomUUID())
+          } catch (cleanupError) {
+            detail = `${detail} ${t.adminImageCleanupError}${cleanupError?.message ? ` ${cleanupError.message}` : ''}`
+          }
         } catch (reconciliationError) {
           detail = `${detail} ${t.adminImagePreservedForReview}${reconciliationError?.message ? ` ${reconciliationError.message}` : ''}`
         }
@@ -3533,6 +4553,7 @@ function AdminCreateProductForm({ t, onCreated }) {
   return (
     <form className="form-section admin-create-form" onSubmit={submit} noValidate>
       <h2>{t.adminAddProductTitle}</h2>
+      <h3>{t.adminProductDetails}</h3>
       <div className="admin-create-grid">
         <label htmlFor="admin-new-name-en">{t.adminNameEnglish}<input id="admin-new-name-en" value={draft.nameEn} onChange={(event) => updateField('nameEn', event.target.value)} required /></label>
         <label htmlFor="admin-new-name-hi">{t.adminNameHindi}<input id="admin-new-name-hi" value={draft.nameHi} onChange={(event) => updateField('nameHi', event.target.value)} required /></label>
@@ -3540,7 +4561,24 @@ function AdminCreateProductForm({ t, onCreated }) {
         <label className="checkbox-label admin-create-availability" htmlFor="admin-new-available"><input id="admin-new-available" type="checkbox" checked={draft.isAvailable} onChange={(event) => updateField('isAvailable', event.target.checked)} />{t.adminAvailable}</label>
         <label className="admin-create-image" htmlFor="admin-new-image">{t.adminProductImage}<input id="admin-new-image" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updateField('imageFile', event.target.files?.[0] || null)} /><span className="notice-line">{draft.imageFile?.name || t.adminOptionalImage}</span></label>
       </div>
-      <AdminPurchaseUnitEditor units={draft.units} disabled={creating} t={t} onChange={(units) => updateField('units', units)} />
+      {!draft.hasVarieties && <AdminPurchaseUnitEditor units={draft.units} disabled={creating} t={t} onChange={(units) => updateField('units', units)} />}
+      <AdminProductVarietiesEditor
+        language={language}
+        enabled={draft.hasVarieties}
+        variants={draft.variants}
+        disabled={creating}
+        t={t}
+        onEnabledChange={(hasVarieties) => {
+          setCreationRequestId(crypto.randomUUID())
+          setDraft((current) => ({ ...current, hasVarieties, variants: hasVarieties ? current.variants : [] }))
+          setFeedback(null)
+        }}
+        onChange={(variants) => {
+          setCreationRequestId(crypto.randomUUID())
+          setDraft((current) => ({ ...current, variants, hasVarieties: true }))
+          setFeedback(null)
+        }}
+      />
       {feedback && <p className={`auth-feedback ${feedback.type}`} role={feedback.type === 'error' ? 'alert' : 'status'}>{feedback.message}</p>}
       <button className="primary-button" type="submit" disabled={creating}>{creating ? t.adminCreatingProduct : t.adminCreateProduct}</button>
     </form>

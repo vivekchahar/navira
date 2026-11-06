@@ -1,5 +1,26 @@
-export function isKilogramUnit(unit) {
+﻿export function isKilogramUnit(unit) {
   return ['kg', 'kilogram', 'kilograms'].includes(String(unit || '').trim().toLowerCase())
+}
+
+export function getProductVariants(product) {
+  const variants = Array.isArray(product?.variants)
+    ? product.variants
+    : Array.isArray(product?.product_variants)
+      ? product.product_variants
+      : []
+
+  return variants
+    .filter((variant) => variant && typeof variant === 'object')
+    .slice()
+    .sort((left, right) => Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0))
+}
+
+export function getActiveProductVariants(product) {
+  return getProductVariants(product).filter((variant) => variant.is_available === true && variant.is_archived !== true)
+}
+
+export function getProductVariant(product, variantId) {
+  return getActiveProductVariants(product).find((variant) => variant.id === variantId) || null
 }
 
 export function getActivePurchaseUnits(product) {
@@ -9,8 +30,35 @@ export function getActivePurchaseUnits(product) {
     .sort((left, right) => Number(left.sort_order) - Number(right.sort_order))
 }
 
+export function getVariantPurchaseUnits(product, variantId) {
+  const variant = getProductVariant(product, variantId)
+  if (variant && Array.isArray(variant.purchase_units)) {
+    return variant.purchase_units
+      .filter((unit) => unit.is_active === true)
+      .slice()
+      .sort((left, right) => Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0))
+  }
+
+  return getActivePurchaseUnits(product).filter((unit) => {
+    if (variantId == null) return unit.variant_id == null || unit.variant_id === undefined
+    return unit.variant_id === variantId
+  })
+}
+
 export function getPurchaseUnit(product, unitId) {
   return getActivePurchaseUnits(product).find((unit) => unit.id === unitId) || null
+}
+
+export function makeCartLineKey(productId, variantId = null, purchaseUnitId = null) {
+  if (!productId) return ''
+  const productKey = String(productId)
+  if (variantId && purchaseUnitId) {
+    return `${productKey}:${String(variantId)}:${String(purchaseUnitId)}`
+  }
+  if (variantId) {
+    return `${productKey}:${String(variantId)}`
+  }
+  return productKey
 }
 
 export function withLegacyPurchaseUnits(products) {
