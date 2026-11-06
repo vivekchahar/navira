@@ -12,18 +12,48 @@ export function validateCreatedOrderMatchesCheckout(order, checkout, orderItems)
   }
 
   const normalizeItems = (items) => items
-    .map((item) => [item.product_id, Number(item.quantity)])
-    .sort(([leftId], [rightId]) => String(leftId).localeCompare(String(rightId)))
+    .map((item) => {
+      const baseItem = [item.product_id, item.purchase_unit_id, Number(item.quantity)]
+      if (item.variant_id != null || item.variant_name != null) {
+        return [item.product_id, item.variant_id ?? '', item.purchase_unit_id, Number(item.quantity)]
+      }
+      return baseItem
+    })
+    .sort((left, right) => {
+      const leftId = String(left[0])
+      const rightId = String(right[0])
+      const leftVariantId = String(left[1] ?? '')
+      const rightVariantId = String(right[1] ?? '')
+      const leftUnitId = String(left[left.length - 2] ?? '')
+      const rightUnitId = String(right[right.length - 2] ?? '')
+      const leftQuantity = Number(left[left.length - 1])
+      const rightQuantity = Number(right[right.length - 1])
+
+      return leftId.localeCompare(rightId)
+        || leftVariantId.localeCompare(rightVariantId)
+        || leftUnitId.localeCompare(rightUnitId)
+        || leftQuantity - rightQuantity
+    })
   const actualItems = normalizeItems(orderItems)
   const requestedItems = normalizeItems(checkout.items)
 
   if (
     actualItems.length !== requestedItems.length
-    || actualItems.some(([productId, quantity], index) => (
-      productId !== requestedItems[index][0]
-      || !Number.isFinite(quantity)
-      || quantity !== requestedItems[index][1]
-    ))
+    || actualItems.some((actualItem, index) => {
+      const requestedItem = requestedItems[index] || []
+      const actualVariant = actualItem[1] ?? ''
+      const requestedVariant = requestedItem[1] ?? ''
+      const actualUnit = actualItem[actualItem.length - 2] ?? ''
+      const requestedUnit = requestedItem[requestedItem.length - 2] ?? ''
+      const actualQuantity = Number(actualItem[actualItem.length - 1])
+      const requestedQuantity = Number(requestedItem[requestedItem.length - 1])
+
+      return actualItem[0] !== requestedItem[0]
+        || String(actualVariant) !== String(requestedVariant)
+        || String(actualUnit) !== String(requestedUnit)
+        || !Number.isFinite(actualQuantity)
+        || actualQuantity !== requestedQuantity
+    })
   ) {
     throw new Error('The order service returned an order that does not match this checkout attempt.')
   }

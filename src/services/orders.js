@@ -23,10 +23,29 @@ export async function createOrder({ items, deliveryAddressId, deliveryWindow, pa
     throw new Error('The order service returned an invalid order response')
   }
 
-  const { data: persistedItems, error: itemsError } = await supabase
+  let { data: persistedItems, error: itemsError } = await supabase
     .from('order_items')
-    .select('product_id, quantity')
+    .select('product_id, purchase_unit_id, quantity')
     .eq('order_id', order.id)
+
+  if (isMissingPurchaseUnitColumn(itemsError)) {
+    const legacyResult = await supabase
+      .from('order_items')
+      .select('product_id, quantity')
+      .eq('order_id', order.id)
+    persistedItems = legacyResult.data
+    itemsError = legacyResult.error
+  }
+
+  if (!itemsError && Array.isArray(items) && items.some((item) => item.variant_id != null || item.variant_name != null)) {
+    const { data: variantPersistedItems, error: variantItemsError } = await supabase
+      .from('order_items')
+      .select('product_id, purchase_unit_id, variant_id, quantity')
+      .eq('order_id', order.id)
+    if (!variantItemsError) {
+      persistedItems = variantPersistedItems || persistedItems
+    }
+  }
 
   if (itemsError) {
     throw new Error(`The created order could not be verified: ${itemsError.message}`)
@@ -54,15 +73,34 @@ export async function getBuyerOrders() {
   const orders = data || []
   if (!orders.length) return orders
 
-  const { data: items, error: itemsError } = await supabase
+  let itemResult = await supabase
     .from('order_items')
-    .select('id, order_id, product_id, product_name, product_unit, quantity, unit_price, line_total')
+    .select('id, order_id, product_id, purchase_unit_id, product_name, product_unit, quantity, variant_id, variant_name, unit_price, line_total')
     .in('order_id', orders.map((order) => order.id))
 
-  if (itemsError) {
-    throw itemsError
+  if (isMissingOrderVariantColumn(itemResult.error)) {
+    itemResult = await supabase
+      .from('order_items')
+      .select('id, order_id, product_id, purchase_unit_id, product_name, product_unit, quantity, unit_price, line_total')
+      .in('order_id', orders.map((order) => order.id))
   }
 
+  if (isMissingPurchaseUnitColumn(itemResult.error)) {
+    itemResult = await supabase
+      .from('order_items')
+      .select('id, order_id, product_id, product_name, product_unit, quantity, variant_id, variant_name, unit_price, line_total')
+      .in('order_id', orders.map((order) => order.id))
+  }
+
+  if (isMissingOrderVariantColumn(itemResult.error)) {
+    itemResult = await supabase
+      .from('order_items')
+      .select('id, order_id, product_id, product_name, product_unit, quantity, unit_price, line_total')
+      .in('order_id', orders.map((order) => order.id))
+  }
+  if (itemResult.error) throw itemResult.error
+
+  const items = itemResult.data
   const itemsByOrder = new Map()
   for (const item of items || []) {
     const orderItems = itemsByOrder.get(item.order_id) || []
@@ -103,4 +141,16 @@ export async function getBuyerOrder(orderId) {
   }
 
   return { order, items: items || [] }
+}
+
+function isMissingPurchaseUnitColumn(error) {
+  const message = String(error?.message || '')
+  return ['42703', 'PGRST204'].includes(error?.code)
+    && /purchase_unit_id/i.test(message)
+}
+
+function isMissingOrderVariantColumn(error) {
+  const message = String(error?.message || '')
+  return ['42703', 'PGRST204'].includes(error?.code)
+    && /(variant_id|variant_name)/i.test(message)
 }

@@ -6,7 +6,7 @@ import { validateCreatedOrderMatchesCheckout } from '../src/services/orderCreati
 const appSource = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8')
 const ordersService = await readFile(new URL('../src/services/orders.js', import.meta.url), 'utf8')
 const orderMigration = await readFile(
-  new URL('../supabase/migrations/20260623000100_product_archive_support.sql', import.meta.url),
+  new URL('../supabase/migrations/20261029000100_product_purchase_units.sql', import.meta.url),
   'utf8',
 )
 const checkout = appSource.slice(
@@ -21,6 +21,7 @@ test('checkout derives buyer identity from the verified session and selects a bu
   assert.match(checkout, /const user = await getVerifiedUser\(\)/)
   assert.match(checkout, /\.eq\('user_id', user\.id\)/)
   assert.match(checkout, /createCheckoutSignature\(\{[\s\S]*buyerId: session\?\.user\?\.id/)
+  assert.match(checkout, /purchase_unit_id: cartItem\.purchase_unit_id/)
   assert.doesNotMatch(checkout.match(/createOrder\(\{([\s\S]*?)\}\)/)?.[1] || '', /buyerId|buyer_id|user_id/)
 })
 
@@ -40,9 +41,9 @@ test('create_order authenticates, checks ownership, validates products and calcu
   assert.match(createOrderFunction, /IF v_buyer_id IS NULL THEN/)
   assert.match(createOrderFunction, /WHERE id = p_delivery_address_id\s+AND user_id = v_buyer_id\s+FOR SHARE/)
   assert.match(createOrderFunction, /requested\.quantity <= 0[\s\S]*requested\.quantity > 10000[\s\S]*requested\.quantity <> round\(requested\.quantity, 3\)/)
-  assert.match(createOrderFunction, /products\.is_available = true[\s\S]*products\.is_archived = false[\s\S]*lower\(trim\(coalesce\(products\.unit, ''\)\)\) = 'kg'/)
-  assert.match(createOrderFunction, /JOIN public\.products[\s\S]*FOR UPDATE/)
-  assert.match(createOrderFunction, /requested\.quantity \* products\.price/)
+  assert.match(createOrderFunction, /products\.is_available = true[\s\S]*products\.is_archived = false[\s\S]*units\.is_active = true/)
+  assert.match(createOrderFunction, /JOIN public\.product_purchase_units AS units[\s\S]*FOR UPDATE OF products, units/)
+  assert.match(createOrderFunction, /requested\.quantity \* units\.price/)
   assert.match(createOrderFunction, /FROM public\.order_settings[\s\S]*WHERE id = true\s+FOR SHARE/)
   assert.match(createOrderFunction, /v_settings\.delivery_charge/)
   assert.match(createOrderFunction, /v_settings\.handling_charge/)
@@ -71,7 +72,7 @@ test('created order verification rejects an old idempotent result with a differe
     payment_method: 'cod',
   }
   const checkout = {
-    items: [{ product_id: 'product-new', quantity: 3 }],
+    items: [{ product_id: 'product-new', purchase_unit_id: 'unit-new', quantity: 3 }],
     deliveryAddressId: 'address-1',
     deliveryWindow: 'morning',
     paymentMethod: 'cod',
@@ -80,26 +81,32 @@ test('created order verification rejects an old idempotent result with a differe
 
   assert.throws(
     () => validateCreatedOrderMatchesCheckout(order, checkout, [
-      { product_id: 'product-old', quantity: 2 },
+      { product_id: 'product-old', purchase_unit_id: 'unit-old', quantity: 2 },
     ]),
     /does not match this checkout attempt/,
   )
   assert.equal(
     validateCreatedOrderMatchesCheckout(order, checkout, [
-      { product_id: 'product-new', quantity: 3 },
+      { product_id: 'product-new', purchase_unit_id: 'unit-new', quantity: 3 },
     ]),
     order,
+  )
+  assert.throws(
+    () => validateCreatedOrderMatchesCheckout(order, checkout, [
+      { product_id: 'product-new', purchase_unit_id: 'different-unit', quantity: 3 },
+    ]),
+    /does not match this checkout attempt/,
   )
   assert.throws(
     () => validateCreatedOrderMatchesCheckout({
       ...order,
       delivery_address_id: 'old-address',
-    }, checkout, [{ product_id: 'product-new', quantity: 3 }]),
+    }, checkout, [{ product_id: 'product-new', purchase_unit_id: 'unit-new', quantity: 3 }]),
     /does not match this checkout attempt/,
   )
 })
 
 test('order service verifies the returned order and persisted item payload before returning it', () => {
-  assert.match(ordersService, /\.from\('order_items'\)[\s\S]*\.select\('product_id, quantity'\)[\s\S]*\.eq\('order_id', order\.id\)/)
+  assert.match(ordersService, /\.from\('order_items'\)[\s\S]*\.select\('product_id, purchase_unit_id, quantity'\)[\s\S]*\.eq\('order_id', order\.id\)/)
   assert.match(ordersService, /validateCreatedOrderMatchesCheckout\(order,[\s\S]*persistedItems\)/)
 })

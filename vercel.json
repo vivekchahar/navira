@@ -1,0 +1,10 @@
+{
+  "rewrites": [
+    { "source": "/contact", "destination": "/index.html" },
+    { "source": "/supplier-registration", "destination": "/index.html" },
+    { "source": "/terms", "destination": "/index.html" },
+    { "source": "/privacy", "destination": "/index.html" },
+    { "source": "/refund-policy", "destination": "/index.html" },
+    { "source": "/delivery-policy", "destination": "/index.html" }
+  ]
+}

@@ -1,0 +1,16 @@
+.git
+.github
+database_backups
+supabase
+tests
+test_*.sql
+inspect_*.sql
+verify_*.sql
+*_audit.sql
+*_security.sql
+*_permissions.sql
+*_data_check.sql
+*_rpcs.json
+*.dump
+*.backup
+*.txt
