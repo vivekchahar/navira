@@ -1,0 +1,14 @@
+﻿User-agent: *
+Allow: /
+
+Disallow: /login
+Disallow: /register
+Disallow: /cart
+Disallow: /checkout
+Disallow: /orders
+Disallow: /addresses
+Disallow: /admin
+Disallow: /my-product-requests
+Disallow: /order-detail/
+
+Sitemap: https://navira.website/sitemap.xml
