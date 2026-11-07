@@ -14,3 +14,5 @@ verify_*.sql
 *.dump
 *.backup
 *.txt
+
+!public/robots.txt
