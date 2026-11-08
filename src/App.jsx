@@ -156,8 +156,32 @@ function App() {
       'refund-policy': t.refundTitle,
       'delivery-policy': t.deliveryTitle,
     }[route] || BRAND_NAME
+
     document.title = `${BRAND_NAME} | ${routeTitle}`
     document.documentElement.lang = language
+
+    const publicRoutes = new Set([
+      'home',
+      'shop',
+      'pricing',
+      'contact',
+      'supplier-registration',
+    ])
+
+    let canonical = document.querySelector('link[rel="canonical"]')
+
+    if (publicRoutes.has(route)) {
+      if (!canonical) {
+        canonical = document.createElement('link')
+        canonical.setAttribute('rel', 'canonical')
+        document.head.appendChild(canonical)
+      }
+
+      const path = route === 'home' ? '/' : `/${route}`
+      canonical.setAttribute('href', `https://navira.website${path}`)
+    } else if (canonical) {
+      canonical.remove()
+    }
   }, [language, route, t])
 
   useEffect(() => {
