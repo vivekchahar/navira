@@ -4615,7 +4615,8 @@ function PricingView({ t }) {
 
 function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthenticated }) {
   const [mode, setMode] = useState(initialMode)
-  const authMethod = 'email'
+  const [loginMethod, setLoginMethod] = useState('email')
+  const authMethod = mode === 'register' ? 'phone' : loginMethod
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -4836,6 +4837,10 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
   }
 
   return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{BRAND_NAME}</p><h1>{title}</h1></div></div>
+    {!isRegistering && <div className="auth-method-switch" role="group" aria-label={t.loginMethod}>
+      <button className={authMethod === 'phone' ? 'primary-button' : 'secondary-button'} type="button" aria-pressed={authMethod === 'phone'} onClick={() => setLoginMethod('phone')}>{t.mobileOtp}</button>
+      <button className={authMethod === 'email' ? 'primary-button' : 'secondary-button'} type="button" aria-pressed={authMethod === 'email'} onClick={() => setLoginMethod('email')}>{t.emailPassword}</button>
+    </div>}
     {authMethod === 'phone' ? <form className="form-section auth-form" onSubmit={handlePhoneOtpSubmit} noValidate>
       {isRegistering && !otpRequested && <label htmlFor="phone-full-name">{t.fullName}<input id="phone-full-name" name="fullName" type="text" value={fullName} onChange={(event) => setFullName(event.target.value)} autoComplete="name" required /></label>}
       {!otpRequested

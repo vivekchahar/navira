@@ -12,23 +12,35 @@ const smsFunction = await readFile(
 )
 
 test('normalizes valid Indian mobile numbers to E.164 and rejects invalid numbers', () => {
-  assert.equal(normalizeIndianPhone('9876543210'), '+919876543210')
-  assert.equal(normalizeIndianPhone('+91 98765-43210'), '+919876543210')
-  assert.equal(normalizeIndianPhone('91 9876543210'), '+919876543210')
-  assert.equal(normalizeIndianPhone('5876543210'), null)
-  assert.equal(normalizeIndianPhone('987654321'), null)
-  assert.equal(normalizeIndianPhone('98765432100'), null)
+  for (const [input, expected] of [
+    ['9045644993', '+919045644993'],
+    ['+919045644993', '+919045644993'],
+    ['919045644993', '+919045644993'],
+    ['09045644993', null],
+    ['1234567890', null],
+    ['+911234567890', null],
+    ['+91 98765-43210', '+919876543210'],
+    ['91 9876543210', '+919876543210'],
+    ['5876543210', null],
+    ['987654321', null],
+    ['98765432100', null],
+  ]) {
+    assert.equal(normalizeIndianPhone(input), expected, input)
+  }
 })
 
-test('SMS hook canonicalizes formatting but accepts only valid Indian E.164 mobile numbers', () => {
+test('SMS hook canonicalizes valid Indian phone representations and rejects invalid formats', () => {
   assert.equal(normalizeIndianE164Phone('+919876544993'), '+919876544993')
+  assert.equal(normalizeIndianE164Phone('919876544993'), '+919876544993')
   assert.equal(normalizeIndianE164Phone('+91 98765-44993'), '+919876544993')
   assert.equal(normalizeIndianE164Phone('+91 (98765) 44993'), '+919876544993')
+  assert.equal(normalizeIndianE164Phone('91 98765-44993'), '+919876544993')
   assert.equal(normalizeIndianE164Phone('+915123456789'), null)
   assert.equal(normalizeIndianE164Phone('+14155552671'), null)
-  assert.equal(normalizeIndianE164Phone('919876544993'), null)
+  assert.equal(normalizeIndianE164Phone('0909876544993'), null)
   assert.equal(normalizeIndianE164Phone('9876544993'), null)
   assert.equal(normalizeIndianE164Phone('+91987654499'), null)
+  assert.equal(normalizeIndianE164Phone('911234567890'), null)
   assert.equal(normalizeIndianE164Phone(null), null)
 })
 
@@ -38,8 +50,11 @@ test('AuthPage supports SMS OTP registration and login while retaining email-pas
     appSource.indexOf('\nfunction EmptyState('),
   )
 
-  assert.match(authPage, /const authMethod = 'email'/)
-  assert.doesNotMatch(authPage, /setAuthMethod|useEmailPassword|useMobileOtp/)
+  assert.match(authPage, /const \[loginMethod, setLoginMethod\] = useState\('email'\)/)
+  assert.match(authPage, /const authMethod = mode === 'register' \? 'phone' : loginMethod/)
+  assert.match(authPage, /auth-method-switch/)
+  assert.match(authPage, /aria-pressed=\{authMethod === 'phone'\}/)
+  assert.match(authPage, /aria-pressed=\{authMethod === 'email'\}/)
   assert.match(authPage, /authMethod === 'phone' \?/)
   assert.match(authPage, /const options = \{ shouldCreateUser: isRegistering \}/)
   assert.match(authPage, /signInWithOtp\(\{[\s\S]*phone: normalizedPhone,[\s\S]*options,/)
