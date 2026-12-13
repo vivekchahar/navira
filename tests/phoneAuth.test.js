@@ -50,12 +50,13 @@ test('AuthPage supports SMS OTP registration and login while retaining email-pas
     appSource.indexOf('\nfunction EmptyState('),
   )
 
-  assert.match(authPage, /const \[loginMethod, setLoginMethod\] = useState\('email'\)/)
+  assert.match(authPage, /const \[loginMethod, setLoginMethod\] = useState\('phone'\)/)
   assert.match(authPage, /const authMethod = mode === 'register' \? 'phone' : loginMethod/)
-  assert.match(authPage, /auth-method-switch/)
-  assert.match(authPage, /aria-pressed=\{authMethod === 'phone'\}/)
-  assert.match(authPage, /aria-pressed=\{authMethod === 'email'\}/)
   assert.match(authPage, /authMethod === 'phone' \?/)
+  assert.match(authPage, /auth-method-link/)
+  assert.match(authPage, /Array\.from\(\{ length: 6 \}/)
+  assert.match(authPage, /setOtpResendSeconds\(30\)/)
+  assert.match(authPage, /resendOtpCountdown/)
   assert.match(authPage, /const options = \{ shouldCreateUser: isRegistering \}/)
   assert.match(authPage, /signInWithOtp\(\{[\s\S]*phone: normalizedPhone,[\s\S]*options,/)
   assert.match(authPage, /verifyOtp\(\{[\s\S]*phone: otpPhone,[\s\S]*token,[\s\S]*type: 'sms'/)

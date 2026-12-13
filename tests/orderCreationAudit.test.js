@@ -29,7 +29,8 @@ test('order service sends only order inputs and the persisted idempotency key', 
   const rpcArguments = ordersService.match(/supabase\.rpc\('create_order', \{([\s\S]*?)\}\)/)?.[1] || ''
   assert.match(rpcArguments, /p_items: items/)
   assert.match(rpcArguments, /p_delivery_address_id: deliveryAddressId/)
-  assert.match(rpcArguments, /p_delivery_window: deliveryWindow/)
+  assert.match(rpcArguments, /p_delivery_window: rpcDeliveryWindow/)
+  assert.match(ordersService, /encodeDeliveryWindowForRpc\(deliveryWindow, deliveryInstruction\)/)
   assert.match(rpcArguments, /p_payment_method: paymentMethod/)
   assert.match(rpcArguments, /p_idempotency_key: idempotencyKey/)
   assert.doesNotMatch(rpcArguments, /buyer_id|user_id|price|subtotal|delivery_charge|handling_charge|total/)

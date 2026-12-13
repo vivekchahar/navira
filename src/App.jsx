@@ -5,6 +5,7 @@ import { createOrder, getBuyerOrder, getBuyerOrders, getMostRecentBuyerOrderWith
 import { preparePreviousOrderCart } from './services/repeatOrder'
 import { clearCheckoutAttempt, createCheckoutSignature, finalizeCheckoutSuccess, prepareCheckoutAttempt, runWithCheckoutSubmissionLock } from './services/checkoutAttempt'
 import { isKilogramUnit, isValidPurchaseUnitQuantity, validatePurchaseUnitDrafts } from './services/purchaseUnits.js'
+import { formatDeliveryWindow, MAX_DELIVERY_INSTRUCTION_LENGTH, normalizeDeliveryInstruction } from './services/deliveryWindows.js'
 import {
   demoVarietyProducts,
   appendProductVariantDraft,
@@ -23,12 +24,15 @@ import {
   validateProductVariantDrafts,
 } from './services/productVarieties.js'
 import { normalizeIndianPhone } from './services/phoneAuth'
+import { createBuyerAddressPayload, hasGpsPin, isValidCoordinatePair } from './services/addressCoordinates.js'
 import { logSessionRestoreFailure } from './services/sessionRestoreDiagnostic'
 import { getAdminOrderDetails, getAdminOrderItems, getAdminOrders, updateAdminOrderStatus } from './services/adminOrders'
 import { getMyNotifications, getMyUnreadNotificationCount, markAllMyNotificationsRead, markMyNotificationRead } from './services/notifications'
 import { getAdminOrderStatusLabel, ORDER_STATUSES } from './services/orderStatus.js'
+import { createWhatsAppUrl, NAVIRA_CONTACTS } from './services/whatsappMessages.js'
 import AdminOrderDetails from './components/AdminOrderDetails.js'
 import AdminOrderStatusControl from './components/AdminOrderStatusControl.jsx'
+import LocationPicker from './components/LocationPicker.jsx'
 import {
   DeliveryPage,
   HelpContactPage,
@@ -51,6 +55,7 @@ import {
   updateAdminProductRequest,
 } from './services/productRequests'
 import { translations } from './i18n/translations'
+import { EmptyState as UIEmptyState, Skeleton } from './components/ui.jsx'
 import './App.css'
 
 const BRAND_NAME = 'Navira'
@@ -108,7 +113,7 @@ function App() {
   const [language, setLanguage] = useState(() => localStorage.getItem('navira-language') || 'en')
   const [route, setRoute] = useState(getRoute)
   const [products, setProducts] = useState([])
-  const [varietyDemoMode, setVarietyDemoMode] = useState(false)
+  const varietyDemoMode = false
   const [productsLoading, setProductsLoading] = useState(true)
   const [productsError, setProductsError] = useState(null)
   const productRequestId = useRef(0)
@@ -495,14 +500,6 @@ function App() {
     setOrderSubmitted(null)
   }
 
-  const toggleVarietyDemoMode = () => {
-    if (!import.meta.env.DEV) return
-    setCart({})
-    setSelectedPurchaseUnits({})
-    setSelectedVariants({})
-    setVarietyDemoMode((current) => !current)
-    setOrderSubmitted(null)
-  }
 
   const repeatPreviousOrder = async (selectedOrderId = null) => {
     if (!session?.user?.id || repeatOrderLock.current) return
@@ -645,15 +642,14 @@ function App() {
 
   return (
     <div className={`site-frame${portalRoute === 'admin' ? ' admin-site-frame' : ''}${showBuyerNavigation ? ' has-bottom-navigation' : ''}`}>
-      {portalRoute !== 'admin' && <Header language={language} changeLanguage={changeLanguage} route={portalRoute} t={t} session={session} verifiedAdminUserId={verifiedAdminUserId} signOut={signOut} search={search} setSearch={setSearch} navigate={navigate} />}
+      {portalRoute !== 'admin' && <Header language={language} changeLanguage={changeLanguage} route={portalRoute} t={t} session={session} signOut={signOut} search={search} setSearch={setSearch} navigate={navigate} />}
       <main>
         {portalRoute === 'home' && <Home t={t} language={language} products={catalogProducts} productsLoading={productsLoading && !varietyDemoMode} productsError={productsError} retryProducts={loadProducts} navigate={navigate} repeatPreviousOrder={repeatPreviousOrder} repeatOrderStatus={repeatOrderStatus} session={session} category={category} setCategory={setCategory} search={search} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} getSelectedVariantId={getSelectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={(product, variantId) => setSelectedVariants((current) => ({ ...current, [product.id]: variantId }))} varietyDemoMode={varietyDemoMode} />}
-      {portalRoute === 'shop' && <Shop t={t} language={language} products={catalogProducts} productsLoading={productsLoading && !varietyDemoMode} productsError={varietyDemoMode ? null : productsError} retryProducts={loadProducts} category={category} setCategory={setCategory} search={search} setSearch={setSearch} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} getSelectedVariantId={getSelectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={(product, variantId) => setSelectedVariants((current) => ({ ...current, [product.id]: variantId }))} varietyDemoMode={varietyDemoMode} onToggleVarietyDemo={toggleVarietyDemoMode} />}
+      {portalRoute === 'shop' && <Shop t={t} language={language} products={catalogProducts} productsLoading={productsLoading && !varietyDemoMode} productsError={varietyDemoMode ? null : productsError} retryProducts={loadProducts} category={category} setCategory={setCategory} search={search} setSearch={setSearch} cart={cart} updateQuantity={updateQuantity} getSelectedPurchaseUnitId={getSelectedPurchaseUnitId} getSelectedVariantId={getSelectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={(product, variantId) => setSelectedVariants((current) => ({ ...current, [product.id]: variantId }))} />}
       {portalRoute === 'cart' && <Cart t={t} language={language} cartItems={cartItems} missingCartIds={missingCartIds} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} navigate={navigate} repeatOrderStatus={repeatOrderStatus} varietyDemoMode={varietyDemoMode} />}
       {portalRoute === 'checkout' && <Checkout t={t} language={language} session={session} cartItems={cartItems} missingCartIds={missingCartIds} cart={cart} updateQuantity={updateQuantity} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} orderSubmitted={orderSubmitted} setOrderSubmitted={setOrderSubmitted} setCart={setCart} refreshProducts={refreshProducts} navigate={navigate} varietyDemoMode={varietyDemoMode} />}
         {portalRoute === 'addresses' && <AddressBook t={t} session={session} navigate={navigate} />}
-        {portalRoute === 'request-product' && <ProductRequestForm t={t} session={session} navigate={navigate} />}
-        {portalRoute === 'my-product-requests' && <MyProductRequests t={t} language={language} session={session} navigate={navigate} />}
+        {['request-product', 'my-product-requests'].includes(portalRoute) && <ProductRequestsHub route={portalRoute} t={t} language={language} session={session} navigate={navigate} />}
         {portalRoute === 'orders' && <Orders t={t} language={language} session={session} navigate={navigate} repeatPreviousOrder={repeatPreviousOrder} repeatOrderStatus={repeatOrderStatus} />}
         {portalRoute.startsWith('order-detail') && <OrderDetail t={t} language={language} session={session} orderId={getOrderDetailId(portalRoute)} navigate={navigate} />}
         {portalRoute === 'restaurant' && <ProfessionalView role="restaurant" t={t} language={language} />}
@@ -671,15 +667,13 @@ function App() {
         {portalRoute === 'delivery-policy' && <DeliveryPage language={language} />}
       </main>
       {portalRoute !== 'admin' && <Footer t={t} navigate={navigate} />}
-      {showBuyerNavigation && <BuyerBottomNavigation route={portalRoute} t={t} itemCount={itemCount} />}
+      {showBuyerNavigation && <BuyerBottomNavigation route={portalRoute} t={t} itemCount={itemCount} subtotal={subtotal} />}
     </div>
   )
 }
 
-function Header({ language, changeLanguage, route, t, session, verifiedAdminUserId, signOut, search, setSearch, navigate }) {
-  const fullName = session?.user?.user_metadata?.full_name
+function Header({ language, changeLanguage, route, t, session, signOut, search, setSearch, navigate }) {
   const [menuOpen, setMenuOpen] = useState(false)
-  const [exploreOpen, setExploreOpen] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [notifications, setNotifications] = useState([])
   const [notificationDataOwnerId, setNotificationDataOwnerId] = useState(null)
@@ -694,7 +688,6 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
   const [markingAllNotifications, setMarkingAllNotifications] = useState(false)
   const menuRef = useRef(null)
   const menuButtonRef = useRef(null)
-  const exploreButtonRef = useRef(null)
   const notificationsRef = useRef(null)
   const notificationsButtonRef = useRef(null)
   const notificationUserId = session?.user?.id
@@ -853,7 +846,6 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
     const handlePointerDown = (event) => {
       if (menuOpen && !menuRef.current?.contains(event.target) && !menuButtonRef.current?.contains(event.target)) {
         setMenuOpen(false)
-        setExploreOpen(false)
       }
       if (notificationsOpen && !notificationsRef.current?.contains(event.target)) {
         setNotificationsOpen(false)
@@ -866,13 +858,7 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
         notificationsButtonRef.current?.focus()
         return
       }
-      if (exploreOpen) {
-        setExploreOpen(false)
-        exploreButtonRef.current?.focus()
-        return
-      }
       setMenuOpen(false)
-      setExploreOpen(false)
       menuButtonRef.current?.focus()
     }
 
@@ -882,22 +868,19 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
       document.removeEventListener('pointerdown', handlePointerDown)
       document.removeEventListener('keydown', handleKeyDown)
     }
-  }, [menuOpen, exploreOpen, notificationsOpen])
+  }, [menuOpen, notificationsOpen])
 
   const closeMenu = () => {
     setMenuOpen(false)
-    setExploreOpen(false)
     menuButtonRef.current?.focus()
   }
   const toggleMenu = () => {
-    if (menuOpen) setExploreOpen(false)
-    else setNotificationsOpen(false)
+    if (!menuOpen) setNotificationsOpen(false)
     setMenuOpen(!menuOpen)
   }
   const toggleNotifications = () => {
     if (!notificationsOpen) {
       setMenuOpen(false)
-      setExploreOpen(false)
       setNotificationsLoading(Boolean(notificationUserId))
       setNotificationsError('')
       setNotificationsErrorOwnerId(null)
@@ -918,10 +901,6 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
             <span className="wordmark-mark" aria-hidden="true"><span /></span>
             <span className="wordmark-copy"><strong>{BRAND_NAME}</strong><small>{t.routeHome}</small></span>
           </a>
-          <div className="location-pill" aria-label={language === 'hi' ? 'डिलीवरी क्षेत्र: आगरा' : 'Service area: Agra'}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
-            <span>Agra</span>
-          </div>
           <div className="notification-anchor" ref={notificationsRef}>
             <button
               ref={notificationsButtonRef}
@@ -1057,45 +1036,19 @@ function Header({ language, changeLanguage, route, t, session, verifiedAdminUser
         >
           <div className="language-switch" aria-label={language === 'hi' ? 'भाषा चुनें' : 'Language selection'}>
             <span className="header-tool-label">{t.languageLabel}</span>
-            <button type="button" className={language === 'hi' ? 'current' : ''} onClick={() => changeLanguage('hi')}>हिंदी</button>
-            <button type="button" className={language === 'en' ? 'current' : ''} onClick={() => changeLanguage('en')}>English</button>
+            <button type="button" className={language === 'hi' ? 'current' : ''} aria-pressed={language === 'hi'} onClick={() => changeLanguage('hi')}>हिंदी</button>
+            <button type="button" className={language === 'en' ? 'current' : ''} aria-pressed={language === 'en'} onClick={() => changeLanguage('en')}>English</button>
           </div>
-          <a className={`header-menu-link${route === 'login' ? ' current' : ''}`} href="#login" title={fullName || session?.user?.email} onClick={closeMenu}>{t.account}</a>
-          <a className={`header-menu-link${route === 'home' ? ' current' : ''}`} href="#home" onClick={closeMenu}>{t.home}</a>
-          <a className={`header-menu-link${route === 'shop' ? ' current' : ''}`} href="#shop" onClick={closeMenu}>{t.shop}</a>
-          <div className="header-menu-explore">
-            <button
-              ref={exploreButtonRef}
-              className="header-menu-link header-menu-explore-toggle"
-              type="button"
-              aria-expanded={exploreOpen}
-              aria-controls="header-explore-options"
-              onClick={() => setExploreOpen((open) => !open)}
-            >
-              <span>{t.navExplore}</span>
-              <span className="header-menu-chevron" aria-hidden="true">⌄</span>
-            </button>
-            <div className="header-menu-explore-options" id="header-explore-options" hidden={!exploreOpen}>
-              <div className="header-menu-explore-option">
-                <span>{t.navRestaurants}</span>
-                <span className="coming-soon-badge">{t.navComingSoon}</span>
-              </div>
-              <div className="header-menu-explore-option">
-                <span>{t.navSuppliers}</span>
-                <span className="coming-soon-badge">{t.navComingSoon}</span>
-              </div>
-            </div>
-          </div>
-          {session?.user?.id && verifiedAdminUserId === session.user.id && (
-            <a className={`header-menu-link${route === 'admin' ? ' current' : ''}`} href="#admin" onClick={closeMenu}>{t.adminProcurement}</a>
-          )}
-          <hr className="header-menu-divider" />
-          <a className={`header-menu-link${route === 'orders' ? ' current' : ''}`} href="#orders" onClick={closeMenu}>{t.orders}</a>
-          <a className={`header-menu-link${route === 'request-product' ? ' current' : ''}`} href="#request-product" onClick={closeMenu}>{t.routeRequestProduct}</a>
-          <a className={`header-menu-link${route === 'my-product-requests' ? ' current' : ''}`} href="#my-product-requests" onClick={closeMenu}>{t.routeMyProductRequests}</a>
           {session ? (
-            <button className="logout-button" type="button" onClick={() => { closeMenu(); signOut() }}>{t.logOut}</button>
-          ) : null}
+            <>
+              <a className={`header-menu-link${route === 'orders' ? ' current' : ''}`} href="#orders" onClick={closeMenu}>{t.routeOrders}</a>
+              <a className={`header-menu-link${route === 'addresses' ? ' current' : ''}`} href="#addresses" onClick={closeMenu}>{t.routeAddresses}</a>
+              <a className={`header-menu-link${['request-product', 'my-product-requests'].includes(route) ? ' current' : ''}`} href="#request-product" onClick={closeMenu}>{t.routeRequestProduct}</a>
+              <button className="logout-button" type="button" onClick={() => { closeMenu(); signOut() }}>{t.logOut}</button>
+            </>
+          ) : (
+            <a className="header-menu-link" href="#login" onClick={closeMenu}>{t.login}</a>
+          )}
         </nav>
       </div>
     </header>
@@ -1120,20 +1073,41 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
     && matchesCategory(product.category, category, product)
     && `${product.name_hi || ''} ${product.name_en || ''}`.toLowerCase().includes(search.toLowerCase()),
   )
+  const displayName = typeof session?.user?.user_metadata?.full_name === 'string'
+    ? session.user.user_metadata.full_name.trim().split(/\s+/)[0]
+    : ''
   return <>
-    <section className="home-hero">
-      <div className="content-width hero-layout">
-        <div className="hero-copy">
-          <h1>{language === 'hi' ? 'हर दिन ताज़ा सामान, आपके कारोबार के लिए।' : <>Fresh produce<br />for your business,<br />every day.</>}</h1>
-          <p className="hero-subtitle">{t.heroSubtitle}</p>
-          <button className="primary-button" type="button" onClick={() => navigate('shop')}>
-            {t.shopNow}<span aria-hidden="true"> →</span>
-          </button>
+    {session ? (
+      <section className="home-welcome">
+        <div className="content-width">
+          <h1>{displayName ? t.homeGreeting.replace('{name}', displayName) : t.homeGreetingGuest}</h1>
+          <article className="repeat-order-card">
+            <div>
+              <h2>{t.repeat}</h2>
+              <p>{t.repeatLastOrderDescription}</p>
+            </div>
+            {session && <button className="home-repeat-action" type="button" onClick={repeatPreviousOrder} disabled={repeatOrderStatus.phase === 'loading'}>
+              {repeatOrderStatus.phase === 'loading' ? t.repeatOrderLoading : repeatOrderStatus.phase === 'error' ? t.retry : t.repeat}
+            </button>}
+            <RepeatOrderFeedback t={t} result={repeatOrderStatus} />
+          </article>
         </div>
-        <img className="hero-produce-image" src="/images/hero-produce-cutout.png" alt={language === 'hi' ? 'ताज़ी सब्ज़ियों और फलों से भरी लकड़ी की पेटी' : 'A wooden crate filled with fresh vegetables and fruit'} />
-      </div>
-    </section>
-    {varietyDemoMode && <div className="content-width"><p className="demo-mode-banner" role="status">{t.varietyDemoWarning}</p></div>}
+      </section>
+    ) : (
+      <section className="home-hero">
+        <div className="content-width hero-layout">
+          <div className="hero-copy">
+            <h1>{language === 'hi' ? 'हर दिन ताज़ा सामान, आपके कारोबार के लिए।' : <>Fresh produce<br />for your business,<br />every day.</>}</h1>
+            <p className="hero-subtitle">{t.heroSubtitle}</p>
+            <button className="primary-button" type="button" onClick={() => navigate('shop')}>
+              {t.shopNow}<span aria-hidden="true"> →</span>
+            </button>
+          </div>
+          <img className="hero-produce-image" src="/images/hero-produce-cutout.png" alt={language === 'hi' ? 'ताज़ी सब्ज़ियों और फलों से भरी लकड़ी की पेटी' : 'A wooden crate filled with fresh vegetables and fruit'} />
+        </div>
+      </section>
+    )}
+    {import.meta.env.DEV && varietyDemoMode && <div className="content-width"><p className="demo-mode-banner" role="status">{t.varietyDemoWarning}</p></div>}
     <section className="category-section" id="categories" aria-label={t.categories}>
       <div className="content-width">
         <div className="category-scroll">
@@ -1165,7 +1139,7 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
     <section className="section-block catalogue-section">
       <div className="content-width">
         <div className="section-heading">
-          <h2>{t.todayFreshProduce}</h2>
+          <h2>{t.popularItems}</h2>
           <button className="text-button" type="button" onClick={() => openCategory('सब देखें')}>
             {t.seeAll}<span aria-hidden="true"> ›</span>
           </button>
@@ -1176,8 +1150,6 @@ function Home({ t, language, products, productsLoading, productsError, retryProd
               : <div className="home-product-list">{visibleProducts.slice(0, 8).map((product) => (
                 <HomeProductCard key={product.id} product={product} language={language} t={t} cart={cart} selectedUnitId={getSelectedPurchaseUnitId(product)} selectedVariantId={getSelectedVariantId(product)} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} />
               ))}</div>}
-        {session && <button className="home-repeat-action" type="button" onClick={repeatPreviousOrder} disabled={repeatOrderStatus.phase === 'loading'}>{repeatOrderStatus.phase === 'loading' ? t.repeatOrderLoading : repeatOrderStatus.phase === 'error' ? t.retry : t.repeat}</button>}
-        <RepeatOrderFeedback t={t} result={repeatOrderStatus} />
       </div>
     </section>
   </>
@@ -1190,18 +1162,21 @@ function HomeProductCard({ product, language, t, cart, selectedUnitId, selectedV
     <div className="home-product-details">
       <div className="home-product-title"><h3>{name}</h3><span className="minimum-order">{t.minimumNotSpecified}</span></div>
       <p className="home-product-meta">{t.productDetailsNotListed}</p>
-      <span className="availability"><svg className="availability-truck" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h11v11H3zM14 10h4l3 3v4h-7z" /><circle cx="7.5" cy="18" r="1.5" /><circle cx="17.5" cy="18" r="1.5" /></svg>{t.available}</span>
+      <ProductAvailability product={product} selectedVariantId={selectedVariantId} t={t} />
       <ProductPurchaseOptions product={product} language={language} t={t} cart={cart} selectedUnitId={selectedUnitId} selectedVariantId={selectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} />
     </div>
   </article>
 }
 
-function BuyerBottomNavigation({ route, t, itemCount }) {
+function BuyerBottomNavigation({ route, t, itemCount, subtotal }) {
   const destinations = [
     ['home', 'bottomHome', <><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></>],
     ['shop', 'bottomCategories', <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></>],
     ['orders', 'bottomOrders', <><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z" /><path d="M9 8h6M9 12h6" /></>],
   ]
+  const cartLabel = (itemCount === 1 ? t.cartPillSingle : t.cartPillItems)
+    .replace('{count}', String(itemCount))
+    .replace('{amount}', formatPrice(subtotal))
   return <nav className="buyer-bottom-navigation" aria-label={t.buyerNavigation}>
     <div className="bottom-navigation-links">{destinations.map(([destination, label, icon]) => (
       <a className={`bottom-navigation-link${route === destination ? ' active' : ''}`} href={`#${destination}`} key={destination} aria-current={route === destination ? 'page' : undefined}>
@@ -1209,34 +1184,54 @@ function BuyerBottomNavigation({ route, t, itemCount }) {
         <span>{t[label]}</span>
       </a>
     ))}</div>
-    <a className="bottom-cart-button" href="#cart">
+    {itemCount > 0 && <a className="bottom-cart-button" href="#cart" aria-label={cartLabel}>
       <svg className="bottom-cart-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2l2.2 10.2a2 2 0 0 0 2 1.6h8.5a2 2 0 0 0 1.9-1.4L21 8H6" /><circle cx="10" cy="20" r="1.2" /><circle cx="18" cy="20" r="1.2" /></svg>
-      <span>{t.viewCart}</span><b>{itemCount}</b><span aria-hidden="true">›</span>
-    </a>
+      <span>{cartLabel}</span>
+    </a>}
   </nav>
 }
 
-function Shop({ t, language, products, productsLoading, productsError, retryProducts, category, setCategory, search, setSearch, cart, updateQuantity, getSelectedPurchaseUnitId, getSelectedVariantId, choosePurchaseUnit, chooseVariant, varietyDemoMode, onToggleVarietyDemo }) {
+function Shop({ t, language, products, productsLoading, productsError, retryProducts, category, setCategory, search, setSearch, cart, updateQuantity, getSelectedPurchaseUnitId, getSelectedVariantId, choosePurchaseUnit, chooseVariant }) {
   const categories = [
-    ['सब देखें', 'View all'],
-    ['सब्ज़ियाँ', 'Vegetables'],
-    ['फल', 'Fruits'],
-    ['हरी सब्ज़ियाँ', 'Leafy greens'],
-    ['आलू और प्याज़', 'Potato & Onion'],
-    ['कंद-मूल', 'Roots & tubers'],
-    ['विदेशी', 'Exotics'],
-    ['मौसमी', 'Seasonal'],
+    ['सब देखें', 'categoryAll'],
+    ['सब्ज़ियाँ', 'categoryVegetables'],
+    ['फल', 'categoryFruits'],
+    ['हरी सब्ज़ियाँ', 'categoryLeafy'],
+    ['आलू और प्याज़', 'categoryPotatoOnion'],
+    ['कंद-मूल', 'categoryRootsTubers'],
+    ['विदेशी', 'categoryExotics'],
+    ['मौसमी', 'categorySeasonal'],
   ]
   const filteredProducts = products.filter((product) => isBuyerProductVisible(product) && matchesCategory(product.category, category, product) && `${product.name_hi || ''} ${product.name_en || ''}`.toLowerCase().includes(search.toLowerCase()))
-  return <section className="page-section shop-page"><div className="content-width"><div className="page-heading"><div><p className="section-kicker">{t.shop}</p><h1>{language === 'hi' ? 'आज की कीमत और मात्रा' : 'Today’s prices and quantities'}</h1></div><a className="primary-button" href="#cart">{t.cart} ({Object.keys(cart).length})</a></div>{import.meta.env.DEV && <div className="variety-demo-controls"><p className="notice-line">{varietyDemoMode ? t.varietyDemoWarning : t.varietyDemoPrompt}</p><button className="secondary-button" type="button" onClick={onToggleVarietyDemo}>{varietyDemoMode ? t.varietyDemoExit : t.varietyDemoStart}</button></div>}<p className="notice-line">{varietyDemoMode ? t.varietyDemoPriceNote : t.priceNote}</p><label className="search-label" htmlFor="product-search">{language === 'hi' ? 'सामान खोजें' : 'Search produce'}<input id="product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={language === 'hi' ? 'जैसे आलू या केला' : 'For example, potato or banana'} /></label><div className="category-tabs shop-tabs">{categories.map(([value, english]) => <button type="button" key={value} className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{language === 'en' ? english : value}</button>)}</div>{productsLoading ? <p className="catalogue-state">{t.loadingProducts}</p> : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div> : !filteredProducts.length ? <p className="catalogue-state">{products.length ? (language === 'hi' ? 'इस खोज या श्रेणी में कोई उत्पाद नहीं मिला।' : 'No products match this search or category.') : t.noProducts}</p> : <div className="shop-list">{filteredProducts.map((product) => <ProductRow key={product.id} product={product} cart={cart} selectedUnitId={getSelectedPurchaseUnitId(product)} selectedVariantId={getSelectedVariantId(product)} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} t={t} language={language} />)}</div>}</div></section>
+  return <section className="page-section shop-page"><div className="content-width">
+    <div className="shop-heading-row"><h1>{t.todayFreshProduce}</h1><a className="shop-cart-link" href="#cart">{t.cart} ({Object.keys(cart).length})</a></div>
+    <nav className="shop-category-bar" aria-label={t.categories}>
+      <div className="shop-category-scroll">{categories.map(([value, labelKey]) => <button type="button" key={value} className={category === value ? 'selected' : ''} aria-pressed={category === value} onClick={() => setCategory(value)}>{t[labelKey]}</button>)}</div>
+    </nav>
+    {productsLoading ? <div className="shop-loading-list" role="status" aria-label={t.loadingProducts}>
+      {Array.from({ length: 4 }, (_, index) => <div className="shop-loading-card" key={index}><Skeleton variant="image" /><div className="shop-loading-copy"><Skeleton variant="title" /><Skeleton variant="text" /><Skeleton variant="text" /></div></div>)}
+    </div> : productsError ? <div className="catalogue-state"><p>{getProductsErrorMessage(productsError, language)}</p><button className="secondary-button" type="button" onClick={retryProducts}>{t.retry}</button></div> : !filteredProducts.length ? <UIEmptyState
+      className="shop-empty-state"
+      icon={<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 9h16l-1.5 11h-13L4 9Z" /><path d="M8 9l4-6 4 6" /><path d="M9 13h6" /></svg>}
+      title={products.length ? t.noMatchingProducts : t.noProducts}
+      action={<button className="secondary-button" type="button" onClick={products.length ? () => { setSearch(''); setCategory(categories[0][0]) } : retryProducts}>{products.length ? t.clearShopFilters : t.retry}</button>}
+    /> : <div className="shop-list">{filteredProducts.map((product) => <ProductRow key={product.id} product={product} cart={cart} selectedUnitId={getSelectedPurchaseUnitId(product)} selectedVariantId={getSelectedVariantId(product)} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} t={t} language={language} />)}</div>}
+  </div></section>
 }
 
 function ProductRow({ product, cart, selectedUnitId, selectedVariantId, choosePurchaseUnit, chooseVariant, updateQuantity, t, language }) {
   const name = getProductName(product, language)
-  return <article className="product-row"><ProductImage product={product} imageClassName="" placeholderClassName="product-image-placeholder" language={language} /><div className="product-info"><div className="product-title"><div><h2>{name}</h2></div><span className="availability">{t.available}</span></div><ProductPurchaseOptions product={product} language={language} t={t} cart={cart} selectedUnitId={selectedUnitId} selectedVariantId={selectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} /></div></article>
+  return <article className="product-row"><ProductImage product={product} imageClassName="shop-product-image" placeholderClassName="shop-product-image" language={language} /><div className="product-info"><div className="product-title"><div><h2>{name}</h2></div><ProductAvailability product={product} selectedVariantId={selectedVariantId} t={t} /></div><ProductPurchaseOptions product={product} language={language} t={t} cart={cart} selectedUnitId={selectedUnitId} selectedVariantId={selectedVariantId} choosePurchaseUnit={choosePurchaseUnit} chooseVariant={chooseVariant} updateQuantity={updateQuantity} shopMode /></div></article>
 }
 
-function ProductPurchaseOptions({ product, language, t, cart, selectedUnitId, selectedVariantId, choosePurchaseUnit, chooseVariant, updateQuantity }) {
+function ProductAvailability({ product, selectedVariantId, t }) {
+  const variants = getBuyerVisibleVariants(product)
+  const variant = variants.find((candidate) => candidate.id === selectedVariantId) || variants[0] || null
+  const available = getBuyerPurchaseUnits(product, variant?.id || null).length > 0
+  return <span className={`availability${available ? '' : ' unavailable'}`}><span className="availability-dot" aria-hidden="true" />{available ? t.availableToday : t.outOfStock}</span>
+}
+
+function ProductPurchaseOptions({ product, language, t, cart, selectedUnitId, selectedVariantId, choosePurchaseUnit, chooseVariant, updateQuantity, shopMode = false }) {
   const variants = getBuyerVisibleVariants(product)
   const variant = variants.find((candidate) => candidate.id === selectedVariantId) || variants[0] || null
   const variantId = variant?.id || null
@@ -1250,14 +1245,15 @@ function ProductPurchaseOptions({ product, language, t, cart, selectedUnitId, se
   })?.[1]
   const quantity = cartItem?.quantity || 0
 
-  if (!purchaseUnits.length || !selectedUnit) return <p className="product-unavailable-message">{t.currentlyUnavailable}</p>
+  if (!purchaseUnits.length || !selectedUnit) return null
 
   return <div className="product-purchase-options">
-    {variants.length > 0 && <div className="variety-selection">
+    {variants.length > 1 && <div className="variety-selection">
       <span className="variety-selection-label">{t.selectVariety}</span>
       <div className="variety-card-grid" role="group" aria-label={t.selectVariety}>
         {variants.map((item) => {
           const itemUnits = getBuyerPurchaseUnits(product, item.id)
+          const unit = itemUnits.find((candidate) => String(candidate.unit_name).trim().toLowerCase() === String(selectedUnit.unit_name).trim().toLowerCase()) || itemUnits[0]
           const isSelected = item.id === variantId
           return <button
             className={`variety-card${isSelected ? ' selected' : ''}`}
@@ -1267,32 +1263,38 @@ function ProductPurchaseOptions({ product, language, t, cart, selectedUnitId, se
             onClick={() => chooseVariant(product, item.id)}
           >
             <strong className="variety-card-name">{getProductName(item, language)}</strong>
-            <span className="variety-card-prices">
-              {itemUnits.map((unit) => <span key={unit.id}>{formatPrice(unit.price, language)} / {getProductUnit(unit.unit_name, language, t)}</span>)}
-            </span>
-            <span className="variety-card-state">{isSelected ? t.selected : t.selectVariety}</span>
+            {unit && <span className="variety-card-price">{formatPrice(unit.price, language)} / {getProductUnit(unit.unit_name, language, t)}</span>}
           </button>
         })}
       </div>
     </div>}
-    <PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} variantId={variantId} choosePurchaseUnit={choosePurchaseUnit} />
+    <PurchaseUnitOptions product={product} language={language} t={t} selectedUnitId={selectedUnit.id} variantId={variantId} choosePurchaseUnit={choosePurchaseUnit} showPrices={variants.length <= 1} />
     <div className="product-actions">
-      <QuantityControl key={`${variantId || 'simple'}:${selectedUnit.id}`} product={product} purchaseUnit={selectedUnit} quantity={quantity} updateQuantity={updateQuantity} variantId={variantId} t={t} language={language} />
-      {quantity > 0 && <strong className="line-total">{formatPrice(quantity * Number(selectedUnit.price), language)}</strong>}
+      <QuantityControl key={`${variantId || 'simple'}:${selectedUnit.id}`} product={product} purchaseUnit={selectedUnit} quantity={quantity} updateQuantity={updateQuantity} variantId={variantId} t={t} language={language} showQuickAdd={shopMode} />
+      {quantity > 0 && <strong className="line-total">{t.lineTotal
+        .replace('{quantity}', formatProductRequestQuantity(quantity, language))
+        .replace('{unit}', getProductUnit(selectedUnit.unit_name, language, t))
+        .replace('{total}', formatPrice(quantity * Number(selectedUnit.price), language))}</strong>}
     </div>
   </div>
 }
 
-function PurchaseUnitOptions({ product, language, t, selectedUnitId, variantId = null, choosePurchaseUnit }) {
+function PurchaseUnitOptions({ product, language, t, selectedUnitId, variantId = null, choosePurchaseUnit, showPrices = true }) {
   const purchaseUnits = getBuyerPurchaseUnits(product, variantId)
-  return <div className="purchase-unit-options" aria-label={language === 'hi' ? 'खरीद की इकाई और कीमत' : 'Purchase units and prices'}>
+  const unitLabel = (unit) => getProductUnit(unit.unit_name, language, t)
+  const unitPriceLabel = (unit) => `${formatPrice(unit.price, language)} / ${unitLabel(unit)}`
+  if (purchaseUnits.length === 1) {
+    const [unit] = purchaseUnits
+    return <div className="purchase-unit-options"><span className="purchase-unit-single">{showPrices ? <strong>{unitPriceLabel(unit)}</strong> : <span>{unitLabel(unit)}</span>}</span></div>
+  }
+  return <div className="purchase-unit-options" role="group" aria-label={language === 'hi' ? 'खरीद की इकाई और कीमत' : 'Purchase units and prices'}>
     {purchaseUnits.map((unit) => <button type="button" key={unit.id} className={selectedUnitId === unit.id ? 'selected' : ''} aria-pressed={selectedUnitId === unit.id} onClick={() => choosePurchaseUnit(product, unit.id, variantId)}>
-      <span>{getProductUnit(unit.unit_name, language, t)}</span><strong>{formatPrice(unit.price, language)}</strong>
+      {showPrices ? <strong>{unitPriceLabel(unit)}</strong> : <span>{unitLabel(unit)}</span>}
     </button>)}
   </div>
 }
 
-function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, variantId = null, t, language, prominentRemove = false }) {
+function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, variantId = null, t, language, prominentRemove = false, showQuickAdd = false }) {
   const productName = getProductName(product, language)
   const unitLabel = getProductUnit(purchaseUnit.unit_name, language, t)
   const supportsFractions = isKilogramUnit(purchaseUnit.unit_name)
@@ -1330,22 +1332,29 @@ function QuantityControl({ product, purchaseUnit, quantity, updateQuantity, vari
     applyQuantity(nextQuantity)
   }
 
-  return (
-    <div className="quantity-entry">
-      <div className="quantity-control">
-        <button type="button" aria-label={`${t.remove} 1 ${unitLabel} ${productName}`} disabled={quantity <= 0} onClick={() => applyQuantity(Math.max(0, quantity - 1))}>−</button>
-        <label className="visually-hidden" htmlFor={`quantity-${product.id}-${purchaseUnit.id}`}>{`${t.quantity} (${productName}, ${unitLabel})`}</label>
-        <input id={`quantity-${product.id}-${purchaseUnit.id}`} type="number" inputMode={supportsFractions ? 'decimal' : 'numeric'} min={supportsFractions ? '0' : '1'} max="10000" step={supportsFractions ? '0.001' : '1'} placeholder="0" value={draft} onChange={(event) => { setDraft(event.target.value); setHasEdited(true); setError('') }} onBlur={commitQuantity} />
-        <button type="button" aria-label={`${t.add} 1 ${unitLabel} ${productName}`} disabled={quantity >= 10000} onClick={() => adjustQuantity(1)}>+</button>
-      </div>
-      <span className="quantity-unit">{unitLabel}</span>
-      {quantity > 0 && <button className={`remove-quantity${prominentRemove ? ' remove-quantity-prominent' : ''}`} type="button" onClick={() => applyQuantity(0)}>
-        {prominentRemove && <svg className="remove-quantity-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M10 11v6m4-6v6M5.5 7l1 13h11l1-13M9 7V4h6v3" /></svg>}
-        {t.remove}
-      </button>}
-      {error && <span className="quantity-error" role="alert">{error}</span>}
-    </div>
-  )
+  const quickAddLabel = (amount) => t.quickAddQuantity.replace('{quantity}', String(amount)).replace('{unit}', t.productUnitKg)
+  const quickAddActionLabel = (amount) => t.quickAddQuantityAction.replace('{quantity}', String(amount)).replace('{unit}', t.productUnitKg)
+  return <div className={`quantity-entry${quantity === 0 ? ' quantity-entry-empty' : ''}`}>
+    {quantity === 0
+      ? <button className="product-add-button" type="button" aria-label={`${t.addToCart} ${productName}`} onClick={() => applyQuantity(1)}>{t.addToCart}</button>
+      : <>
+        <div className="quantity-control">
+          <button type="button" aria-label={`${t.remove} 1 ${unitLabel} ${productName}`} disabled={quantity <= 0} onClick={() => applyQuantity(Math.max(0, quantity - 1))}>−</button>
+          <label className="visually-hidden" htmlFor={`quantity-${product.id}-${purchaseUnit.id}`}>{`${t.quantity} (${productName}, ${unitLabel})`}</label>
+          <input id={`quantity-${product.id}-${purchaseUnit.id}`} type="number" inputMode={supportsFractions ? 'decimal' : 'numeric'} min={supportsFractions ? '0' : '1'} max="10000" step={supportsFractions ? '0.001' : '1'} placeholder="0" value={draft} onChange={(event) => { setDraft(event.target.value); setHasEdited(true); setError('') }} onBlur={commitQuantity} />
+          <button type="button" aria-label={`${t.add} 1 ${unitLabel} ${productName}`} disabled={quantity >= 10000} onClick={() => adjustQuantity(1)}>+</button>
+        </div>
+        {showQuickAdd && supportsFractions && <div className="quick-add-quantities" role="group" aria-label={t.quickAddQuantities}>
+          {[10, 25, 50].map((amount) => <button type="button" key={amount} aria-label={quickAddActionLabel(amount)} onClick={() => adjustQuantity(amount)}>{quickAddLabel(amount)}</button>)}
+        </div>}
+        <span className="quantity-unit">{unitLabel}</span>
+        <button className={`remove-quantity${prominentRemove ? ' remove-quantity-prominent' : ''}`} type="button" onClick={() => applyQuantity(0)}>
+          {prominentRemove && <svg className="remove-quantity-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M10 11v6m4-6v6M5.5 7l1 13h11l1-13M9 7V4h6v3" /></svg>}
+          {t.remove}
+        </button>
+      </>}
+    {error && <span className="quantity-error" role="alert">{error}</span>}
+  </div>
 }
 
 function ProductImage({ product, imageClassName, placeholderClassName, language = 'en' }) {
@@ -1395,12 +1404,17 @@ function getProductsErrorMessage(error, language) {
     : copy.en.productsError
 }
 
-function formatPrice(value, language = 'en') {
+function formatPrice(value, _language = 'en') {
   if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) {
     return '—'
   }
 
-  return new Intl.NumberFormat(language === 'hi' ? 'hi-IN' : 'en-IN', { style: 'currency', currency: 'INR' }).format(Number(value))
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  }).format(Number(value))
 }
 
 function formatProductRequestQuantity(value, language = 'en') {
@@ -1455,6 +1469,15 @@ function translateOrderValue(value, t, kind) {
   return key ? t[key] : value
 }
 
+function getOrderTimelineStep(orderStatus) {
+  const normalized = String(orderStatus || '').toLowerCase().replace(/[\s-]/g, '_')
+  if (normalized === 'cancelled' || normalized === 'canceled') return -1
+  if (normalized === 'delivered') return 3
+  if (normalized === 'out_for_delivery') return 2
+  if (normalized === 'preparing' || normalized === 'ready') return 1
+  return 0
+}
+
 function matchesCategory(category, selectedCategory, product = {}) {
   if (selectedCategory === 'सब देखें') return true
   const normalized = String(category || '').toLowerCase()
@@ -1473,12 +1496,58 @@ function matchesCategory(category, selectedCategory, product = {}) {
 
 function Cart({ t, language, cartItems, missingCartIds, updateQuantity, subtotal, deliveryCharge, handlingCharge, total, navigate, repeatOrderStatus, varietyDemoMode }) {
   const hasCartItems = cartItems.length > 0 || missingCartIds.length > 0
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.cart}</p><h1>{t.cartReview}</h1></div><a className="text-button" href="#shop">{t.addMoreProduce}</a></div>{varietyDemoMode && <p className="demo-mode-banner" role="status">{t.varietyDemoWarning}</p>}<RepeatOrderFeedback t={t} result={repeatOrderStatus} />{hasCartItems ? <><div className="cart-list">{cartItems.map(({ product, cartItem, cartKey, variantId, variant }) => {
-    const selectedUnit = getBuyerPurchaseUnits(product, variantId).find((unit) => unit.id === cartItem.purchase_unit_id)
-    const canOrder = isBuyerProductVisible(product) && selectedUnit
-    const invalidMessage = !product.is_available || product.is_archived || (variantId && (!variant || variant.is_archived || !variant.is_available)) ? t.currentlyUnavailable : t.purchaseUnitUnavailable
-    return <div className="cart-line" key={cartKey}><div className="cart-product-detail"><strong>{getProductName(product, language)}{variant ? ` · ${getProductName(variant, language)}` : ''}</strong>{canOrder && <span>{formatPrice(selectedUnit.price, language)} / {getProductUnit(selectedUnit.unit_name, language, t)}</span>}</div>{canOrder ? <QuantityControl key={`${variantId || 'simple'}:${selectedUnit.id}`} product={product} purchaseUnit={selectedUnit} quantity={cartItem.quantity} updateQuantity={updateQuantity} variantId={variantId} t={t} language={language} prominentRemove /> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0, cartItem.purchase_unit_id, variantId)}>{t.remove}</button></div>}{canOrder && <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong>}</div>
-  })}{missingCartIds.map(({ cartKey, cartItem, productId }) => <div className="cart-line cart-invalid-item" key={cartKey}><div><strong>{t.removedProduct}</strong><p className="product-unavailable-message">{t.productNoLongerAvailable}</p></div><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0, cartItem.purchase_unit_id, cartItem.variant_id)}>{t.remove}</button></div>)}</div><Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated /><p className="notice-line">{t.finalCharges}</p><button className="primary-button full-button" type="button" onClick={() => navigate('checkout')} disabled={varietyDemoMode}>{varietyDemoMode ? t.varietyDemoCheckoutBlocked : t.checkout}</button></> : <EmptyState t={t} navigate={navigate} />}</div></section>
+  return (
+    <section className="page-section cart-page">
+      <div className="content-width narrow-content">
+        <div className="page-heading">
+          <div><p className="section-kicker">{t.cart}</p><h1>{t.cartReview}</h1></div>
+          <a className="text-button" href="#shop">{t.addMoreProduce}</a>
+        </div>
+        {import.meta.env.DEV && varietyDemoMode && <p className="demo-mode-banner" role="status">{t.varietyDemoWarning}</p>}
+        <RepeatOrderFeedback t={t} result={repeatOrderStatus} />
+        {hasCartItems ? (
+          <>
+            <div className="cart-list">
+              {cartItems.map(({ product, cartItem, cartKey, variantId, variant }) => {
+                const selectedUnit = getBuyerPurchaseUnits(product, variantId).find((unit) => unit.id === cartItem.purchase_unit_id)
+                const canOrder = isBuyerProductVisible(product) && selectedUnit
+                const invalidMessage = !product.is_available || product.is_archived || (variantId && (!variant || variant.is_archived || !variant.is_available)) ? t.currentlyUnavailable : t.purchaseUnitUnavailable
+                return (
+                  <article className="cart-line" key={cartKey}>
+                    <ProductImage product={product} imageClassName="cart-product-image" placeholderClassName="cart-product-image" language={language} />
+                    <div className="cart-product-detail">
+                      <strong>{getProductName(product, language)}{variant ? ` · ${getProductName(variant, language)}` : ''}</strong>
+                      {canOrder && <span>{formatPrice(selectedUnit.price, language)} / {getProductUnit(selectedUnit.unit_name, language, t)}</span>}
+                    </div>
+                    {canOrder ? (
+                      <QuantityControl key={`${variantId || 'simple'}:${selectedUnit.id}`} product={product} purchaseUnit={selectedUnit} quantity={cartItem.quantity} updateQuantity={updateQuantity} variantId={variantId} t={t} language={language} prominentRemove />
+                    ) : (
+                      <div className="cart-invalid-item">
+                        <p className="product-unavailable-message">{invalidMessage}</p>
+                        <button className="text-button" type="button" onClick={() => updateQuantity(product, 0, cartItem.purchase_unit_id, variantId)}>{t.remove}</button>
+                      </div>
+                    )}
+                    {canOrder && <strong className="cart-line-total">{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong>}
+                  </article>
+                )
+              })}
+              {missingCartIds.map(({ cartKey, cartItem, productId }) => (
+                <article className="cart-line cart-invalid-item" key={cartKey}>
+                  <div><strong>{t.removedProduct}</strong><p className="product-unavailable-message">{t.productNoLongerAvailable}</p></div>
+                  <button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0, cartItem.purchase_unit_id, cartItem.variant_id)}>{t.remove}</button>
+                </article>
+              ))}
+            </div>
+            <div className="cart-summary-dock" role="group" aria-label={t.orderSummary}>
+              <Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated />
+              {import.meta.env.DEV && <p className="notice-line">{t.finalCharges}</p>}
+              <button className="primary-button full-button" type="button" onClick={() => navigate('checkout')} disabled={varietyDemoMode}>{import.meta.env.DEV && varietyDemoMode ? t.varietyDemoCheckoutBlocked : t.checkout}</button>
+            </div>
+          </>
+        ) : <EmptyState t={t} navigate={navigate} />}
+      </div>
+    </section>
+  )
 }
 
 function RepeatOrderFeedback({ t, result }) {
@@ -1510,7 +1579,10 @@ function Summary({ t, language = 'en', subtotal, deliveryCharge, handlingCharge,
 function Checkout({ t, language, session, cartItems, missingCartIds, cart, subtotal, deliveryCharge, handlingCharge, total, orderSubmitted, setOrderSubmitted, setCart, updateQuantity, refreshProducts, navigate, varietyDemoMode }) {
   const [addresses, setAddresses] = useState([])
   const [selectedAddressId, setSelectedAddressId] = useState('')
+  const [addressSelectionOpen, setAddressSelectionOpen] = useState(false)
   const [deliveryWindow, setDeliveryWindow] = useState('morning')
+  const [deliveryInstruction, setDeliveryInstruction] = useState('')
+  const [deliveryInstructionTouched, setDeliveryInstructionTouched] = useState(false)
   const [paymentMethod, setPaymentMethod] = useState('cod')
   const [loadingAddresses, setLoadingAddresses] = useState(Boolean(session))
   const [addressLoadError, setAddressLoadError] = useState('')
@@ -1523,14 +1595,19 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
   const checkoutAttemptReadySignature = useRef('')
   const submittingRef = useRef(false)
   const cartItemCount = Object.keys(cart).length
+  const selectedAddress = addresses.find((address) => address.id === selectedAddressId)
   const checkoutSignature = useMemo(() => createCheckoutSignature({
     buyerId: session?.user?.id,
     items: cart,
     deliveryAddressId: selectedAddressId,
     deliveryWindow,
+    deliveryInstruction: normalizeDeliveryInstruction(deliveryInstruction),
     paymentMethod,
-  }), [cart, deliveryWindow, paymentMethod, selectedAddressId, session?.user?.id])
+  }), [cart, deliveryInstruction, deliveryWindow, paymentMethod, selectedAddressId, session?.user?.id])
   const checkoutAttemptMatches = checkoutAttempt?.checkoutSignature === checkoutSignature
+  const customDeliveryInstructionError = deliveryWindow === 'custom'
+    && deliveryInstructionTouched
+    && !normalizeDeliveryInstruction(deliveryInstruction)
 
   useEffect(() => {
     let active = true
@@ -1552,7 +1629,7 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
         const user = await getVerifiedUser()
         const { data, error: fetchError } = await supabase
         .from('buyer_addresses')
-        .select('id, label, recipient_name, phone, address_line1, address_line2, area, city, state, pincode, is_default')
+        .select('id, label, recipient_name, phone, address_line1, address_line2, area, city, state, pincode, is_default, latitude, longitude')
         .eq('user_id', user.id)
         .order('is_default', { ascending: false })
         .order('created_at', { ascending: false })
@@ -1615,16 +1692,23 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
 
   const submitOrder = () => runWithCheckoutSubmissionLock(submittingRef, async () => {
     setError('')
-    if (varietyDemoMode) {
-      setError(t.varietyDemoCheckoutBlocked)
-      return
+    if (import.meta.env.DEV) {
+      if (varietyDemoMode) {
+        setError(t.varietyDemoCheckoutBlocked)
+        return
+      }
     }
+    if (varietyDemoMode) return
     if (!session) {
       setError(t.logInToPlaceOrder)
       return
     }
     if (!cartItemCount) {
       setError(language === 'hi' ? 'आपकी टोकरी खाली है।' : 'Your cart is empty.')
+      return
+    }
+    if (deliveryWindow === 'custom' && !normalizeDeliveryInstruction(deliveryInstruction)) {
+      setDeliveryInstructionTouched(true)
       return
     }
     if (
@@ -1698,6 +1782,7 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
         }),
         deliveryAddressId: selectedAddressId,
         deliveryWindow,
+        deliveryInstruction: normalizeDeliveryInstruction(deliveryInstruction),
         paymentMethod,
         idempotencyKey: checkoutAttempt.idempotencyKey,
       })
@@ -1720,7 +1805,10 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
       setOrderSubmitted(confirmedOrder)
     } catch (submitError) {
       console.error('Unable to create order', submitError)
-      setError(`${t.orderCouldNotBePlaced}${submitError?.message ? ` ${submitError.message}` : ''}`)
+      const detail = submitError?.code === 'invalid_delivery_window'
+        ? t.deliveryWindowInvalid
+        : submitError?.message
+      setError(`${t.orderCouldNotBePlaced}${detail ? ` ${detail}` : ''}`)
     } finally {
       setSubmitting(false)
     }
@@ -1737,50 +1825,171 @@ function Checkout({ t, language, session, cartItems, missingCartIds, cart, subto
   }
 
   return (
-    <section className="page-section">
-      <div className="content-width narrow-content">
+    <section className="page-section checkout-page">
+      <div className="content-width narrow-content checkout-content">
         <div className="page-heading">
           <div>
-            <p className="section-kicker">{language === 'hi' ? 'चरण 2 / 2' : 'Step 2 of 2'}</p>
-            <h1>{language === 'hi' ? 'डिलीवरी की जानकारी' : 'Delivery details'}</h1>
+            <p className="section-kicker">{t.stepTwo}</p>
+            <h1>{t.deliveryDetails}</h1>
           </div>
         </div>
         {orderSubmitted ? (
-          <div className="confirmation">
+          <div className="confirmation checkout-confirmation">
+            <div className="confirmation-check" aria-hidden="true">
+              <svg viewBox="0 0 48 48" focusable="false"><path d="m13 24 7 7 15-16" /></svg>
+            </div>
             <p className="section-kicker">{t.orderPlaced}</p>
             <h2>{t.orderPlacedSuccess}</h2>
             <p><strong>{t.orderId}:</strong> {getBuyerFacingOrderNumber(orderSubmitted)}</p>
+            <p className="confirmation-delivery"><strong>{t.expectedDelivery}:</strong> {formatDeliveryWindow(orderSubmitted, t)}</p>
             <Summary t={t} language={language} subtotal={orderSubmitted.subtotal} deliveryCharge={orderSubmitted.delivery_charge} handlingCharge={orderSubmitted.handling_charge} total={orderSubmitted.total} />
             <p className="notice-line"><strong>{t.status}:</strong> {translateOrderValue(orderSubmitted.order_status, t, 'status')} · <strong>{t.payment}:</strong> {translateOrderValue(orderSubmitted.payment_status, t, 'payment')}</p>
-            <button className="primary-button" type="button" onClick={() => navigate(`order-detail/${orderSubmitted.id}`)}>{t.viewOrder}</button>
+            <div className="checkout-confirmation-actions">
+              <button className="primary-button" type="button" onClick={() => navigate(`order-detail/${orderSubmitted.id}`)}>{t.viewOrder}</button>
+              <a className="secondary-button" href="#shop">{t.backToShop}</a>
+            </div>
+            <a className="text-button whatsapp-order-help" href={createWhatsAppUrl(NAVIRA_CONTACTS[0], t.whatsappOrderMessage.replace('{orderNumber}', getBuyerFacingOrderNumber(orderSubmitted)))} target="_blank" rel="noopener noreferrer">{t.whatsappOrderHelp}</a>
           </div>
         ) : (
           <>
-            <div className="form-section">
-              <div className="checkout-address-note"><strong>{t.address}</strong><p className="notice-line">{t.chooseSavedAddress}</p><a className="secondary-button" href="#addresses">{t.manageAddresses}</a></div>
-              {loadingAddresses ? <p className="catalogue-state" role="status">{t.loadingAddresses}</p> : addressLoadError ? <div><p className="auth-feedback error" role="alert">{addressLoadError}</p><button className="secondary-button" type="button" onClick={retryAddressLoad} disabled={loadingAddresses}>{t.addressesRetry}</button></div> : addresses.length ? <label htmlFor="checkout-address">{t.address}<select id="checkout-address" value={selectedAddressId} onChange={(event) => setSelectedAddressId(event.target.value)} required disabled={submitting}><option value="">-- {t.chooseAddress} --</option>{addresses.map((address) => <option key={address.id} value={address.id}>{address.label} · {address.recipient_name} · {address.city}</option>)}</select></label> : <p className="auth-feedback error" role="alert">{t.noAddresses}</p>}
-              <label>{t.window}<select value={deliveryWindow} onChange={(event) => setDeliveryWindow(event.target.value)} disabled={submitting}><option value="morning">{t.morningWindow}</option><option value="later">{t.laterWindow}</option></select></label>
-              <label>{t.paymentMethod}<select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)} disabled={submitting}><option value="cod">{t.cashOnDelivery}</option><option value="upi">UPI</option></select></label>
-            </div>
-            <div className="review-box">
-              <h2>{t.review}</h2>
+            <section className="checkout-card checkout-address-card" aria-labelledby="checkout-address-heading">
+              <div className="checkout-card-heading">
+                <h2 id="checkout-address-heading">{t.address}</h2>
+                {addresses.length > 0 && !loadingAddresses && <button className="text-button" type="button" onClick={() => setAddressSelectionOpen((open) => !open)} aria-expanded={addressSelectionOpen}>{t.changeAddress}</button>}
+              </div>
+              <p className="checkout-card-description">{t.chooseSavedAddress}</p>
+              {loadingAddresses ? (
+                <div className="checkout-address-loading" aria-busy="true">
+                  <p className="visually-hidden" role="status">{t.loadingAddresses}</p>
+                  <Skeleton className="checkout-skeleton-line" />
+                  <Skeleton className="checkout-skeleton-line checkout-skeleton-line-short" />
+                </div>
+              ) : addressLoadError ? (
+                <div className="checkout-inline-error">
+                  <p className="auth-feedback error" role="alert">{addressLoadError}</p>
+                  <button className="secondary-button" type="button" onClick={retryAddressLoad} disabled={loadingAddresses}>{t.addressesRetry}</button>
+                </div>
+              ) : addresses.length ? (
+                <>
+                  {!addressSelectionOpen && selectedAddress && (
+                    <div className="selected-address">
+                      <div className="selected-address-heading">
+                        <strong>{selectedAddress.label}</strong>
+                        {hasGpsPin(selectedAddress) && <span className="gps-pinned-badge">{t.gpsPinned}</span>}
+                      </div>
+                      <span>{selectedAddress.recipient_name} · {selectedAddress.phone}</span>
+                      <span>{[selectedAddress.address_line1, selectedAddress.address_line2, selectedAddress.area, selectedAddress.city, selectedAddress.state, selectedAddress.pincode].filter(Boolean).join(', ')}</span>
+                      {!hasGpsPin(selectedAddress) && <a className="text-button checkout-gps-prompt" href="#addresses">{t.addGpsPrompt}</a>}
+                    </div>
+                  )}
+                  {addressSelectionOpen && (
+                    <fieldset className="checkout-radio-list address-options">
+                      <legend className="visually-hidden">{t.chooseAddress}</legend>
+                      {addresses.map((address) => (
+                        <label className={`checkout-radio-card address-option${selectedAddressId === address.id ? ' selected' : ''}`} key={address.id}>
+                          <input type="radio" name="checkout-address" value={address.id} checked={selectedAddressId === address.id} onChange={() => { setSelectedAddressId(address.id); setAddressSelectionOpen(false) }} disabled={submitting} />
+                          <span><strong>{address.label}{hasGpsPin(address) && <span className="gps-pinned-badge">{t.gpsPinned}</span>}</strong><span>{address.recipient_name} · {address.phone}</span><span>{[address.address_line1, address.address_line2, address.area, address.city, address.state, address.pincode].filter(Boolean).join(', ')}</span></span>
+                        </label>
+                      ))}
+                    </fieldset>
+                  )}
+                </>
+              ) : (
+                <div className="checkout-inline-error">
+                  <p className="auth-feedback error" role="alert">{t.noAddresses}</p>
+                  <a className="secondary-button" href="#addresses">{t.manageAddresses}</a>
+                </div>
+              )}
+            </section>
+
+            <section className="checkout-card" aria-labelledby="checkout-window-heading">
+              <h2 id="checkout-window-heading">{t.window}</h2>
+              <fieldset className="checkout-radio-list">
+                <legend className="visually-hidden">{t.window}</legend>
+                <label className={`checkout-radio-card${deliveryWindow === 'early_morning' ? ' selected' : ''}`}>
+                  <input type="radio" name="delivery-window" value="early_morning" checked={deliveryWindow === 'early_morning'} onChange={() => { setDeliveryWindow('early_morning'); setDeliveryInstructionTouched(false) }} disabled={submitting} />
+                  <span>{t.earlyMorningWindow}</span>
+                </label>
+                <label className={`checkout-radio-card${deliveryWindow === 'morning' ? ' selected' : ''}`}>
+                  <input type="radio" name="delivery-window" value="morning" checked={deliveryWindow === 'morning'} onChange={() => { setDeliveryWindow('morning'); setDeliveryInstructionTouched(false) }} disabled={submitting} />
+                  <span>{t.morningWindow}</span>
+                </label>
+                <label className={`checkout-radio-card${deliveryWindow === 'later' ? ' selected' : ''}`}>
+                  <input type="radio" name="delivery-window" value="later" checked={deliveryWindow === 'later'} onChange={() => { setDeliveryWindow('later'); setDeliveryInstructionTouched(false) }} disabled={submitting} />
+                  <span>{t.laterWindow}</span>
+                </label>
+                <label className={`checkout-radio-card${deliveryWindow === 'custom' ? ' selected' : ''}`}>
+                  <input type="radio" name="delivery-window" value="custom" checked={deliveryWindow === 'custom'} onChange={() => { setDeliveryWindow('custom'); setDeliveryInstructionTouched(false) }} disabled={submitting} />
+                  <span>{t.customTiming}</span>
+                </label>
+              </fieldset>
+              {deliveryWindow === 'custom' && (
+                <div className="custom-delivery-instruction">
+                  <label htmlFor="custom-delivery-instruction">{t.customDeliveryInstructionLabel}</label>
+                  <input
+                    id="custom-delivery-instruction"
+                    type="text"
+                    value={deliveryInstruction}
+                    maxLength={MAX_DELIVERY_INSTRUCTION_LENGTH}
+                    onChange={(event) => setDeliveryInstruction(event.target.value)}
+                    onBlur={() => setDeliveryInstructionTouched(true)}
+                    aria-invalid={customDeliveryInstructionError}
+                    aria-describedby={customDeliveryInstructionError ? 'custom-delivery-instruction-error' : undefined}
+                    required
+                    disabled={submitting}
+                    placeholder={t.customDeliveryInstructionPlaceholder}
+                  />
+                  {customDeliveryInstructionError && <p className="custom-delivery-instruction-error" id="custom-delivery-instruction-error" role="alert">{t.customDeliveryInstructionRequired}</p>}
+                </div>
+              )}
+            </section>
+
+            <section className="checkout-card" aria-labelledby="checkout-payment-heading">
+              <h2 id="checkout-payment-heading">{t.paymentMethod}</h2>
+              <fieldset className="checkout-radio-list checkout-payment-options">
+                <legend className="visually-hidden">{t.paymentMethod}</legend>
+                <label className={`checkout-radio-card${paymentMethod === 'cod' ? ' selected' : ''}`}>
+                  <input type="radio" name="payment-method" value="cod" checked={paymentMethod === 'cod'} onChange={() => setPaymentMethod('cod')} disabled={submitting} />
+                  <span>{t.cashOnDelivery}</span>
+                </label>
+                <label className={`checkout-radio-card${paymentMethod === 'upi' ? ' selected' : ''}`}>
+                  <input type="radio" name="payment-method" value="upi" checked={paymentMethod === 'upi'} onChange={() => setPaymentMethod('upi')} disabled={submitting} />
+                  <span>UPI</span>
+                </label>
+              </fieldset>
+            </section>
+
+            <section className="checkout-card checkout-order-summary" aria-labelledby="checkout-summary-heading">
+              <h2 id="checkout-summary-heading">{t.orderSummary}</h2>
               {cartItems.map(({ product, cartItem, cartKey, variantId, variant }) => {
                 const selectedUnit = getBuyerPurchaseUnits(product, variantId).find((unit) => unit.id === cartItem.purchase_unit_id)
                 const canOrder = isBuyerProductVisible(product) && selectedUnit
                 const invalidMessage = !product.is_available || product.is_archived || (variantId && (!variant || variant.is_archived || !variant.is_available)) ? t.currentlyUnavailable : t.purchaseUnitUnavailable
-                return <div className="checkout-review-item" key={cartKey}>
-                  <span>{getProductName(product, language)}{variant ? ` · ${getProductName(variant, language)}` : ''} · {cartItem.quantity} {selectedUnit ? getProductUnit(selectedUnit.unit_name, language, t) : ''}</span>
-                  {canOrder ? <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0, cartItem.purchase_unit_id, variantId)}>{t.remove}</button></div>}
-                </div>
+                return (
+                  <div className="checkout-review-item" key={cartKey}>
+                    <span>{getProductName(product, language)}{variant ? ` · ${getProductName(variant, language)}` : ''} · {cartItem.quantity} {selectedUnit ? getProductUnit(selectedUnit.unit_name, language, t) : ''}</span>
+                    {canOrder ? <strong>{formatPrice(cartItem.quantity * Number(selectedUnit.price), language)}</strong> : <div className="cart-invalid-item"><p className="product-unavailable-message">{invalidMessage}</p><button className="text-button" type="button" onClick={() => updateQuantity(product, 0, cartItem.purchase_unit_id, variantId)}>{t.remove}</button></div>}
+                  </div>
+                )
               })}
-              {missingCartIds.map(({ cartKey, cartItem, productId }) => <div className="checkout-review-item cart-invalid-item" key={cartKey}><span>{t.removedProduct}</span><div><p className="product-unavailable-message">{t.productNoLongerAvailable}</p><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0, cartItem.purchase_unit_id, cartItem.variant_id)}>{t.remove}</button></div></div>)}
+              {missingCartIds.map(({ cartKey, cartItem, productId }) => (
+                <div className="checkout-review-item cart-invalid-item" key={cartKey}>
+                  <span>{t.removedProduct}</span>
+                  <div><p className="product-unavailable-message">{t.productNoLongerAvailable}</p><button className="text-button" type="button" onClick={() => updateQuantity({ id: productId }, 0, cartItem.purchase_unit_id, cartItem.variant_id)}>{t.remove}</button></div>
+                </div>
+              ))}
               <Summary t={t} language={language} subtotal={subtotal} deliveryCharge={deliveryCharge} handlingCharge={handlingCharge} total={total} estimated />
-            </div>
-            <p className="notice-line">{t.finalCharges}</p>
+              {import.meta.env.DEV && <p className="notice-line">{t.finalCharges}</p>}
+            </section>
+
             {error && <p className="auth-feedback error" role="alert">{error}</p>}
             {checkoutAttemptError && <div className="auth-feedback error" role="alert">{checkoutAttemptError} <button className="text-button" type="button" onClick={() => setCheckoutAttemptRetry((current) => current + 1)}>{t.retry}</button></div>}
-            {varietyDemoMode && <p className="demo-mode-banner" role="status">{t.varietyDemoCheckoutBlocked}</p>}
-            <button className="primary-button full-button" type="button" onClick={submitOrder} disabled={varietyDemoMode || submitting || loadingAddresses || !addresses.length || !selectedAddressId || !checkoutAttemptMatches}>{varietyDemoMode ? t.varietyDemoCheckoutBlocked : submitting ? t.placingOrder : t.confirm}</button>
+            {import.meta.env.DEV && varietyDemoMode && <p className="demo-mode-banner" role="status">{t.varietyDemoCheckoutBlocked}</p>}
+            <div className="checkout-submit-dock">
+              <button className="primary-button full-button" type="button" onClick={submitOrder} disabled={varietyDemoMode || submitting || loadingAddresses || !addresses.length || !selectedAddressId || !checkoutAttemptMatches}>
+                {import.meta.env.DEV && varietyDemoMode ? t.varietyDemoCheckoutBlocked : submitting ? t.placingOrder : `${t.placeOrder} – ${total === null || total === undefined ? t.feeNotCalculated : formatPrice(total, language)}`}
+              </button>
+            </div>
           </>
         )}
       </div>
@@ -1800,6 +2009,8 @@ function createEmptyAddress() {
     state: '',
     pin_code: '',
     is_default: false,
+    latitude: null,
+    longitude: null,
   }
 }
 
@@ -1842,7 +2053,7 @@ function AddressBook({ t, session, navigate }) {
       const user = await getVerifiedUser()
       const { data, error: fetchError } = await supabase
         .from('buyer_addresses')
-        .select('id, user_id, label, recipient_name, phone, address_line1, address_line2, area, city, state, pincode, is_default, created_at')
+        .select('id, user_id, label, recipient_name, phone, address_line1, address_line2, area, city, state, pincode, is_default, created_at, latitude, longitude')
         .eq('user_id', user.id)
         .order('is_default', { ascending: false })
         .order('created_at', { ascending: false })
@@ -1883,6 +2094,12 @@ function AddressBook({ t, session, navigate }) {
     setSuccess('')
   }
 
+  const updateCoordinates = (latitude, longitude) => {
+    setForm((current) => ({ ...current, latitude, longitude }))
+    setError('')
+    setSuccess('')
+  }
+
   const openAddForm = () => {
     setEditingAddressId(null)
     setForm(createEmptyAddress())
@@ -1904,6 +2121,8 @@ function AddressBook({ t, session, navigate }) {
       state: address.state || '',
       pin_code: address.pincode || '',
       is_default: Boolean(address.is_default),
+      latitude: address.latitude ?? null,
+      longitude: address.longitude ?? null,
     })
     setShowForm(true)
     setError('')
@@ -1934,23 +2153,16 @@ function AddressBook({ t, session, navigate }) {
       setError(t.invalidPin)
       return
     }
+    if (!isValidCoordinatePair(form.latitude ?? null, form.longitude ?? null)) {
+      setError(t.locationCoordinatesInvalid)
+      return
+    }
 
     setSubmitting(true)
     let addressId = editingAddressId
     try {
       const user = await getVerifiedUser()
-      const payload = {
-        label: form.label.trim(),
-        recipient_name: form.recipient_name.trim(),
-        phone: form.phone.trim(),
-        address_line1: form.address_line_1.trim(),
-        address_line2: form.address_line_2.trim() || null,
-        area: form.area.trim(),
-        city: form.city.trim(),
-        state: form.state.trim(),
-        pincode: form.pin_code.trim(),
-        is_default: false,
-      }
+      const payload = createBuyerAddressPayload(form)
 
       if (editingAddressId) {
         const { error: updateError } = await supabase
@@ -1990,12 +2202,15 @@ function AddressBook({ t, session, navigate }) {
       }
     } catch (saveError) {
       console.error('Unable to save buyer address', saveError)
+      const saveErrorDetail = saveError?.code === 'invalid_address_coordinates'
+        ? t.locationCoordinatesInvalid
+        : saveError?.message
       if (mountedRef.current) {
-        setError(`${editingAddressId ? t.addressUpdateError : t.addressSaveError}${saveError?.message ? ` ${saveError.message}` : ''}`)
+        setError(`${editingAddressId ? t.addressUpdateError : t.addressSaveError}${saveErrorDetail ? ` ${saveErrorDetail}` : ''}`)
       }
       void loadAddresses().then(() => {
         if (mountedRef.current) {
-          setError(`${editingAddressId ? t.addressUpdateError : t.addressSaveError}${saveError?.message ? ` ${saveError.message}` : ''}`)
+          setError(`${editingAddressId ? t.addressUpdateError : t.addressSaveError}${saveErrorDetail ? ` ${saveErrorDetail}` : ''}`)
         }
       })
     } finally {
@@ -2106,10 +2321,10 @@ function AddressBook({ t, session, navigate }) {
     return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.addresses}</p><h1>{t.manageAddresses}</h1></div></div><div className="empty-state"><h2>{t.loginToManageAddresses}</h2><button className="primary-button" type="button" onClick={() => navigate('login')}>{t.goToLogin}</button></div></div></section>
   }
 
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.addresses}</p><h1>{t.addressBookTitle}</h1></div><button className="primary-button" type="button" onClick={openAddForm}>{t.addAddress}</button></div>{success && <p className="auth-feedback success" role="status">{success}</p>}{error && <p className="auth-feedback error" role="alert">{error}</p>}{showForm && <AddressForm t={t} form={form} editing={Boolean(editingAddressId)} submitting={submitting} updateForm={updateForm} saveAddress={saveAddress} closeForm={closeForm} />}{loading ? <p className="catalogue-state">{t.loadingAddresses}</p> : addresses.length ? <div className="address-list">{addresses.map((address) => <AddressCard key={address.id} address={address} t={t} disabled={submitting} editAddress={openEditForm} deleteAddress={deleteAddress} setDefaultAddress={setDefaultAddress} />)}</div> : !error && !showForm && <div className="empty-state"><h2>{t.noAddresses}</h2><button className="secondary-button" type="button" onClick={openAddForm}>{t.addAddress}</button></div>}</div></section>
+  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.addresses}</p><h1>{t.addressBookTitle}</h1></div><button className="primary-button" type="button" onClick={openAddForm}>{t.addAddress}</button></div>{success && <p className="auth-feedback success" role="status">{success}</p>}{error && <p className="auth-feedback error" role="alert">{error}</p>}{showForm && <AddressForm t={t} form={form} editing={Boolean(editingAddressId)} submitting={submitting} updateForm={updateForm} onCoordinatesChange={updateCoordinates} saveAddress={saveAddress} closeForm={closeForm} />}{loading ? <p className="catalogue-state">{t.loadingAddresses}</p> : addresses.length ? <div className="address-list">{addresses.map((address) => <AddressCard key={address.id} address={address} t={t} disabled={submitting} editAddress={openEditForm} deleteAddress={deleteAddress} setDefaultAddress={setDefaultAddress} />)}</div> : !error && !showForm && <div className="empty-state"><h2>{t.noAddresses}</h2><button className="secondary-button" type="button" onClick={openAddForm}>{t.addAddress}</button></div>}</div></section>
 }
 
-function AddressForm({ t, form, editing, submitting, updateForm, saveAddress, closeForm }) {
+function AddressForm({ t, form, editing, submitting, updateForm, onCoordinatesChange, saveAddress, closeForm }) {
   const fields = [
     ['label', t.label, 'text', true],
     ['recipient_name', t.recipientName, 'text', true],
@@ -2122,11 +2337,23 @@ function AddressForm({ t, form, editing, submitting, updateForm, saveAddress, cl
     ['pin_code', t.pinCode, 'text', true],
   ]
 
-  return <form className="form-section address-form" onSubmit={saveAddress} noValidate><div className="address-form-heading"><h2>{editing ? t.editAddress : t.addAddress}</h2><button className="text-button" type="button" onClick={closeForm}>{t.cancel}</button></div>{fields.map(([field, label, type, required]) => <label key={field} htmlFor={`address-${field}`}>{label}<input id={`address-${field}`} name={field} type={type} value={form[field]} onChange={(event) => updateForm(field, event.target.value)} required={required} autoComplete={field === 'recipient_name' ? 'name' : field === 'phone' ? 'tel' : field === 'address_line_1' ? 'street-address' : field === 'city' ? 'address-level2' : field === 'state' ? 'address-level1' : field === 'pin_code' ? 'postal-code' : 'off'} /></label>)}<label className="checkbox-label" htmlFor="address-default"><input id="address-default" name="is_default" type="checkbox" checked={form.is_default} onChange={(event) => updateForm('is_default', event.target.checked)} />{t.defaultAddress}</label><div className="address-form-actions"><button className="primary-button" type="submit" disabled={submitting}>{submitting ? (form.is_default ? '...' : '...') : editing ? t.updateAddress : t.saveAddress}</button><button className="secondary-button" type="button" onClick={closeForm} disabled={submitting}>{t.cancel}</button></div></form>
+  return <form className="form-section address-form" onSubmit={saveAddress} noValidate>
+    <div className="address-form-heading"><h2>{editing ? t.editAddress : t.addAddress}</h2><button className="text-button" type="button" onClick={closeForm}>{t.cancel}</button></div>
+    {fields.map(([field, label, type, required]) => <label key={field} htmlFor={`address-${field}`}>{label}<input id={`address-${field}`} name={field} type={type} value={form[field]} onChange={(event) => updateForm(field, event.target.value)} required={required} autoComplete={field === 'recipient_name' ? 'name' : field === 'phone' ? 'tel' : field === 'address_line_1' ? 'street-address' : field === 'city' ? 'address-level2' : field === 'state' ? 'address-level1' : field === 'pin_code' ? 'postal-code' : 'off'} /></label>)}
+    <LocationPicker
+      t={t}
+      latitude={form.latitude}
+      longitude={form.longitude}
+      onCoordinatesChange={onCoordinatesChange}
+      disabled={submitting}
+    />
+    <label className="checkbox-label" htmlFor="address-default"><input id="address-default" name="is_default" type="checkbox" checked={form.is_default} onChange={(event) => updateForm('is_default', event.target.checked)} />{t.defaultAddress}</label>
+    <div className="address-form-actions"><button className="primary-button" type="submit" disabled={submitting}>{submitting ? (form.is_default ? '...' : '...') : editing ? t.updateAddress : t.saveAddress}</button><button className="secondary-button" type="button" onClick={closeForm} disabled={submitting}>{t.cancel}</button></div>
+  </form>
 }
 
 function AddressCard({ address, t, disabled, editAddress, deleteAddress, setDefaultAddress }) {
-  return <article className="address-card"><div className="address-card-heading"><div><h2>{address.label}</h2>{address.is_default && <span className="availability">{t.defaultLabel}</span>}</div><strong>{address.recipient_name}</strong></div><p>{address.phone}</p><p>{address.address_line1}{address.address_line2 ? `, ${address.address_line2}` : ''}</p><p>{address.area}, {address.city}, {address.state} - {address.pincode}</p><div className="address-card-actions">{!address.is_default && <button className="text-button" type="button" onClick={() => setDefaultAddress(address.id)} disabled={disabled}>{t.setDefault}</button>}<button className="text-button" type="button" onClick={() => editAddress(address)} disabled={disabled}>{t.edit}</button><button className="text-button danger-button" type="button" onClick={() => deleteAddress(address)} disabled={disabled}>{t.delete}</button></div></article>
+  return <article className="address-card"><div className="address-card-heading"><div><h2>{address.label}</h2>{address.is_default && <span className="availability">{t.defaultLabel}</span>}{hasGpsPin(address) && <span className="gps-pinned-badge">{t.gpsPinned}</span>}</div><strong>{address.recipient_name}</strong></div><p>{address.phone}</p><p>{address.address_line1}{address.address_line2 ? `, ${address.address_line2}` : ''}</p><p>{address.area}, {address.city}, {address.state} - {address.pincode}</p><div className="address-card-actions">{!address.is_default && <button className="text-button" type="button" onClick={() => setDefaultAddress(address.id)} disabled={disabled}>{t.setDefault}</button>}<button className="text-button" type="button" onClick={() => editAddress(address)} disabled={disabled}>{t.edit}</button><button className="text-button danger-button" type="button" onClick={() => deleteAddress(address)} disabled={disabled}>{t.delete}</button></div></article>
 }
 
 function Orders({ t, language, session, navigate, repeatPreviousOrder, repeatOrderStatus }) {
@@ -2179,7 +2406,7 @@ function Orders({ t, language, session, navigate, repeatPreviousOrder, repeatOrd
   }
 
   return (
-    <section className="page-section">
+    <section className="page-section orders-page">
       <div className="content-width narrow-content">
         <div className="page-heading">
           <div><p className="section-kicker">{t.orders}</p><h1>{t.recent}</h1></div>
@@ -2187,7 +2414,18 @@ function Orders({ t, language, session, navigate, repeatPreviousOrder, repeatOrd
             <button className="secondary-button" type="button" onClick={reloadOrders} disabled={loading}>{t.ordersRefresh}</button>
           </div>
         </div>
-        {loading && <p className="catalogue-state" role="status">{t.ordersLoading}</p>}
+        {loading && (
+          <div className="orders-loading" role="status" aria-label={t.ordersLoading}>
+            <p className="visually-hidden" role="status">{t.ordersLoading}</p>
+            {[0, 1, 2].map((index) => (
+              <article className="order-card order-card-skeleton" key={index} aria-hidden="true">
+                <Skeleton variant="title" />
+                <Skeleton variant="text" />
+                <Skeleton variant="text" />
+              </article>
+            ))}
+          </div>
+        )}
         {error && (
           <div>
             <p className="auth-feedback error" role="alert">{error}</p>
@@ -2203,23 +2441,27 @@ function Orders({ t, language, session, navigate, repeatPreviousOrder, repeatOrd
         {!loading && orders.length > 0 && (
           <div className="order-list">
             {orders.map((order) => (
-              <article className="plain-panel" key={order.id}>
-                <div className="order-summary-line">
-                  <strong>{t.orderLabel} {getBuyerFacingOrderNumber(order)}</strong>
-                  <span>{translateOrderValue(order.order_status, t, 'status')} · {translateOrderValue(order.payment_status, t, 'payment')}</span>
-                </div>
-                <p className="notice-line">{formatProductRequestDate(order.created_at, language)}</p>
-                {order.items?.map((item) => (
-                  <div className="order-summary-line" key={item.id}>
-                    <span>{item.product_name}{item.variant_name ? ` · ${item.variant_name}` : ''} · {item.quantity} {getProductUnit(item.product_unit, language, t)}</span>
-                    <strong>{formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong>
+              <article className="order-card" key={order.id}>
+                <div className="order-card-heading">
+                  <div>
+                    <p className="order-card-label">{t.orderLabel}</p>
+                    <h2>{getBuyerFacingOrderNumber(order)}</h2>
                   </div>
-                ))}
-                <div className="order-summary-line">
-                  <span>{formatPrice(order.total, language)}</span>
+                  <span className={`order-status-pill status-${String(order.order_status || 'pending').toLowerCase().replace(/[\s-]/g, '-')}`}>
+                    {translateOrderValue(order.order_status, t, 'status')}
+                  </span>
+                </div>
+                <div className="order-card-meta">
+                  <time dateTime={order.created_at || undefined}>{formatProductRequestDate(order.created_at, language)}</time>
+                  <span>{order.items?.length === 1 ? t.orderItemCountOne : t.orderItemCount.replace('{count}', String(order.items?.length || 0))}</span>
+                  <span>{translateOrderValue(order.payment_status, t, 'payment')}</span>
+                  <span className="order-delivery-window">{formatDeliveryWindow(order, t)}</span>
+                </div>
+                <div className="order-card-footer">
+                  <strong className="order-card-total">{formatPrice(order.total, language)}</strong>
                   <div className="order-card-actions">
                     <button
-                      className="text-button"
+                      className="secondary-button"
                       type="button"
                       onClick={() => repeatPreviousOrder(order.id)}
                       disabled={repeatOrderStatus.phase === 'loading'}
@@ -2301,6 +2543,32 @@ function formatProductRequestDate(value, language) {
         dateStyle: 'medium',
         timeStyle: 'short',
       }).format(date)
+}
+
+function ProductRequestsHub({ route, t, language, session, navigate }) {
+  return (
+    <div className="product-request-hub">
+      <nav className="product-request-tabs content-width narrow-content" aria-label={t.productRequestTabs}>
+        <a
+          className={route === 'request-product' ? 'selected' : ''}
+          href="#request-product"
+          aria-current={route === 'request-product' ? 'page' : undefined}
+        >
+          {t.productRequestTabNew}
+        </a>
+        <a
+          className={route === 'my-product-requests' ? 'selected' : ''}
+          href="#my-product-requests"
+          aria-current={route === 'my-product-requests' ? 'page' : undefined}
+        >
+          {t.productRequestTabMine}
+        </a>
+      </nav>
+      {route === 'my-product-requests'
+        ? <MyProductRequests t={t} language={language} session={session} navigate={navigate} />
+        : <ProductRequestForm t={t} session={session} navigate={navigate} />}
+    </div>
+  )
 }
 
 function ProductRequestForm({ t, session, navigate }) {
@@ -2557,7 +2825,7 @@ function OrderDetail({ t, language, session, orderId, navigate }) {
   }
 
   if (loading) {
-    return <section className="page-section"><div className="content-width narrow-content"><p className="catalogue-state" role="status">{t.orderLoading}</p></div></section>
+    return <section className="page-section order-detail-page"><div className="content-width narrow-content"><p className="visually-hidden" role="status">{t.orderLoading}</p><div className="order-detail-loading" aria-hidden="true"><Skeleton variant="title" /><Skeleton variant="text" /><Skeleton variant="text" /><Skeleton variant="image" /></div></div></section>
   }
 
   if (error || !result) {
@@ -2565,7 +2833,101 @@ function OrderDetail({ t, language, session, orderId, navigate }) {
   }
 
   const { order, items } = result
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.orders}</p><h1>{t.orderDetails}</h1></div><button className="secondary-button" type="button" onClick={reloadOrder} disabled={loading}>{t.orderDetailsRefresh}</button></div><div className="plain-panel"><p><strong>{t.orderId}:</strong> {getBuyerFacingOrderNumber(order)}</p><p><strong>{t.status}:</strong> {translateOrderValue(order.order_status, t, 'status')} · <strong>{t.payment}:</strong> {translateOrderValue(order.payment_status, t, 'payment')}</p>{items.map((item) => <div className="order-summary-line" key={item.id}><span>{item.product_name}{item.variant_name ? ` · ${item.variant_name}` : ''} · {item.quantity} {getProductUnit(item.product_unit, language, t)}</span><strong>{formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong></div>)}<Summary t={t} language={language} subtotal={order.subtotal} deliveryCharge={order.delivery_charge} handlingCharge={order.handling_charge} total={order.total} /></div><button className="secondary-button" type="button" onClick={() => navigate('orders')}>{t.orders}</button></div></section>
+  const timelineStep = getOrderTimelineStep(order.order_status)
+  const timelineSteps = [
+    { label: t.timelineConfirmed, key: 'confirmed' },
+    { label: t.timelinePacked, key: 'packed' },
+    { label: t.timelineOnTheWay, key: 'on-the-way' },
+    { label: t.timelineDelivered, key: 'delivered' },
+  ]
+  const orderNumber = getBuyerFacingOrderNumber(order)
+  const addressParts = [
+    order.address_label,
+    order.recipient_name,
+    order.address_line_1,
+    order.address_line_2,
+    order.address_area,
+    order.address_city,
+    order.address_state,
+    order.address_pin_code,
+  ].filter(Boolean)
+  const whatsappMessage = t.whatsappOrderHelpMessage.replace('{orderNumber}', orderNumber)
+
+  return (
+    <section className="page-section order-detail-page">
+      <div className="content-width narrow-content">
+        <div className="page-heading order-detail-heading">
+          <div>
+            <p className="section-kicker">{t.orders}</p>
+            <h1>{t.orderDetails}</h1>
+          </div>
+          <button className="secondary-button" type="button" onClick={reloadOrder} disabled={loading}>{t.orderDetailsRefresh}</button>
+        </div>
+
+        <article className="order-detail-card">
+          <div className="order-detail-card-heading">
+            <div>
+              <p className="order-card-label">{t.orderLabel}</p>
+              <h2>{orderNumber}</h2>
+              <time dateTime={order.created_at || undefined}>{formatProductRequestDate(order.created_at, language)}</time>
+            </div>
+            <span className={`order-status-pill status-${String(order.order_status || 'pending').toLowerCase().replace(/[\s-]/g, '-')}`}>
+              {translateOrderValue(order.order_status, t, 'status')}
+            </span>
+          </div>
+
+          {timelineStep >= 0 ? (
+            <section className="order-timeline-section" aria-labelledby="order-timeline-heading">
+              <h3 id="order-timeline-heading">{t.orderStatusTimeline}</h3>
+              <ol className="order-timeline" aria-label={t.orderStatusTimeline}>
+                {timelineSteps.map((step, index) => (
+                  <li className={`${index < timelineStep ? 'complete' : ''}${index === timelineStep ? ' current' : ''}`.trim()} key={step.key} aria-current={index === timelineStep ? 'step' : undefined}>
+                    <span className="order-timeline-marker" aria-hidden="true">{index < timelineStep ? '✓' : index + 1}</span>
+                    <span>{step.label}</span>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          ) : (
+            <p className="order-cancelled-notice" role="status">{t.statusCancelled}</p>
+          )}
+        </article>
+
+        <article className="order-detail-card">
+          <h2>{t.items}</h2>
+          <div className="order-detail-items">
+            {items.map((item) => (
+              <div className="order-detail-item" key={item.id}>
+                <span>{item.product_name}{item.variant_name ? ` · ${item.variant_name}` : ''}</span>
+                <span>{item.quantity} {getProductUnit(item.product_unit, language, t)}</span>
+                <strong>{formatPrice(item.line_total ?? Number(item.quantity) * Number(item.unit_price), language)}</strong>
+              </div>
+            ))}
+          </div>
+        </article>
+
+        <article className="order-detail-card">
+          <h2>{t.orderSummary}</h2>
+          <Summary t={t} language={language} subtotal={order.subtotal} deliveryCharge={order.delivery_charge} handlingCharge={order.handling_charge} total={order.total} />
+        </article>
+
+        <article className="order-detail-card order-detail-facts">
+          <h2>{t.deliveryAddress}</h2>
+          <p>{addressParts.length ? addressParts.join(', ') : t.address}</p>
+          <dl>
+            <div><dt>{t.deliveryWindow}</dt><dd>{formatDeliveryWindow(order, t)}</dd></div>
+            <div><dt>{t.paymentMethod}</dt><dd>{order.payment_method === 'upi' ? 'UPI' : t.cashOnDelivery}</dd></div>
+            <div><dt>{t.orderPaymentStatus}</dt><dd>{translateOrderValue(order.payment_status, t, 'payment')}</dd></div>
+          </dl>
+        </article>
+
+        <div className="order-detail-actions">
+          <a className="primary-button" href={createWhatsAppUrl(NAVIRA_CONTACTS[0], whatsappMessage)} target="_blank" rel="noopener noreferrer">{t.helpOnWhatsApp}</a>
+          <button className="secondary-button" type="button" onClick={() => navigate('orders')}>{t.orders}</button>
+        </div>
+      </div>
+    </section>
+  )
 }
 
 function ProfessionalView({ role, t, language }) {
@@ -4615,7 +4977,7 @@ function PricingView({ t }) {
 
 function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthenticated }) {
   const [mode, setMode] = useState(initialMode)
-  const [loginMethod, setLoginMethod] = useState('email')
+  const [loginMethod, setLoginMethod] = useState('phone')
   const authMethod = mode === 'register' ? 'phone' : loginMethod
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
@@ -4632,10 +4994,19 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
   const [otp, setOtp] = useState('')
   const [otpRequested, setOtpRequested] = useState(false)
   const [otpSubmitting, setOtpSubmitting] = useState(false)
+  const [otpResendSeconds, setOtpResendSeconds] = useState(0)
   const otpBusyRef = useRef(false)
+  const otpDigitRefs = useRef([])
 
   const isRegistering = mode === 'register'
   const title = isRegistering ? t.createAccount : t.login
+
+  useEffect(() => {
+    if (otpResendSeconds <= 0) return undefined
+
+    const timer = window.setTimeout(() => setOtpResendSeconds((seconds) => Math.max(0, seconds - 1)), 1000)
+    return () => window.clearTimeout(timer)
+  }, [otpResendSeconds])
 
   const toggleMode = () => {
     const nextMode = isRegistering ? 'login' : 'register'
@@ -4644,6 +5015,7 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
     setSuccess('')
     setOtpRequested(false)
     setOtp('')
+    setOtpResendSeconds(0)
     navigate(nextMode)
   }
 
@@ -4680,6 +5052,7 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
       setOtpPhone(normalizedPhone)
       setOtp('')
       setOtpRequested(true)
+      setOtpResendSeconds(30)
       setSuccess(t.otpSent)
     } catch {
       setError(t.otpSendError)
@@ -4735,8 +5108,37 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
     setOtpRequested(false)
     setOtpPhone('')
     setOtp('')
+    setOtpResendSeconds(0)
     setError('')
     setSuccess('')
+  }
+
+  const updateOtpDigit = (index, value) => {
+    const digits = value.replace(/\D/g, '').slice(0, 6)
+    const nextOtp = Array.from({ length: 6 }, (_, digitIndex) => otp[digitIndex] || '')
+
+    if (digits.length > 1) {
+      digits.slice(0, 6 - index).split('').forEach((digit, digitIndex) => {
+        nextOtp[index + digitIndex] = digit
+      })
+      setOtp(nextOtp.join(''))
+      otpDigitRefs.current[Math.min(index + digits.length, 5)]?.focus()
+      return
+    }
+
+    nextOtp[index] = digits
+    setOtp(nextOtp.join(''))
+    if (digits && index < 5) otpDigitRefs.current[index + 1]?.focus()
+  }
+
+  const handleOtpKeyDown = (event, index) => {
+    if (event.key === 'Backspace' && !otp[index] && index > 0) {
+      otpDigitRefs.current[index - 1]?.focus()
+    } else if (event.key === 'ArrowLeft' && index > 0) {
+      otpDigitRefs.current[index - 1]?.focus()
+    } else if (event.key === 'ArrowRight' && index < 5) {
+      otpDigitRefs.current[index + 1]?.focus()
+    }
   }
 
   const handleSubmit = async (event) => {
@@ -4836,23 +5238,28 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
     return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{t.login}</p><h1>{t.accountReady}</h1></div></div><div className="form-section auth-account"><p>{signedInName}</p>{signedInIdentity && <p className="notice-line">{signedInIdentity}</p>}<button className="secondary-button" type="button" onClick={signOut}>{t.logOut}</button></div>{notice && <p className="auth-feedback success" role="status">{notice}</p>}</div></section>
   }
 
-  return <section className="page-section"><div className="content-width narrow-content"><div className="page-heading"><div><p className="section-kicker">{BRAND_NAME}</p><h1>{title}</h1></div></div>
-    {!isRegistering && <div className="auth-method-switch" role="group" aria-label={t.loginMethod}>
-      <button className={authMethod === 'phone' ? 'primary-button' : 'secondary-button'} type="button" aria-pressed={authMethod === 'phone'} onClick={() => setLoginMethod('phone')}>{t.mobileOtp}</button>
-      <button className={authMethod === 'email' ? 'primary-button' : 'secondary-button'} type="button" aria-pressed={authMethod === 'email'} onClick={() => setLoginMethod('email')}>{t.emailPassword}</button>
-    </div>}
-    {authMethod === 'phone' ? <form className="form-section auth-form" onSubmit={handlePhoneOtpSubmit} noValidate>
+  return (
+    <section className="page-section auth-page">
+      <div className="content-width narrow-content auth-content">
+        <a className="auth-brand" href="#home" aria-label={`${BRAND_NAME} home`}>
+          <span className="wordmark-mark" aria-hidden="true"><span /></span>
+          <strong>{BRAND_NAME}</strong>
+        </a>
+        <h1 className="auth-heading">{title}</h1>
+        <p className="auth-method-title">{authMethod === 'phone' ? t.mobileOtp : t.emailPassword}</p>
+        <p className="auth-helper">{isRegistering ? t.authRegisterHelper : authMethod === 'phone' ? t.authLoginHelper : t.authEmailHelper}</p>
+        {authMethod === 'phone' ? <form className="form-section auth-form" onSubmit={handlePhoneOtpSubmit} noValidate>
       {isRegistering && !otpRequested && <label htmlFor="phone-full-name">{t.fullName}<input id="phone-full-name" name="fullName" type="text" value={fullName} onChange={(event) => setFullName(event.target.value)} autoComplete="name" required /></label>}
       {!otpRequested
-        ? <label htmlFor="auth-phone">{t.mobileNumber}<input id="auth-phone" name="phone" type="tel" inputMode="tel" autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="+91 98765 43210" required /></label>
-        : <><p className="notice-line" role="status">{t.otpSentTo} <strong>{otpPhone}</strong></p><label htmlFor="auth-otp">{t.otpCode}<input id="auth-otp" name="otp" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{4,6}" maxLength={6} value={otp} onChange={(event) => setOtp(event.target.value.replace(/\D/g, '').slice(0, 6))} required /></label></>}
+        ? <label htmlFor="auth-phone">{t.mobileNumber}<span className="auth-phone-input"><span className="auth-country-code" aria-hidden="true">{t.indiaCallingCode}</span><input id="auth-phone" name="phone" type="tel" inputMode="numeric" autoComplete="tel-national" value={phone} onChange={(event) => setPhone(event.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="98765 43210" maxLength={10} required /></span></label>
+        : <div className="auth-otp-field"><span className="auth-otp-label">{t.otpCode}</span><p className="notice-line" role="status">{t.otpSentTo} <strong>{otpPhone}</strong></p><div className="auth-otp-digits" role="group" aria-label={t.otpCode}>{Array.from({ length: 6 }, (_, index) => <input key={index} ref={(element) => { otpDigitRefs.current[index] = element }} aria-label={`${t.otpCode} ${index + 1}`} type="text" inputMode="numeric" autoComplete={index === 0 ? 'one-time-code' : 'off'} pattern="[0-9]" maxLength={6} value={otp[index] || ''} onChange={(event) => updateOtpDigit(index, event.target.value)} onKeyDown={(event) => handleOtpKeyDown(event, index)} required={index < 4} />)}</div></div>}
       {error && <p className="auth-feedback error" role="alert">{error}</p>}
       {success && <p className="auth-feedback success" role="status">{success}</p>}
       {otpRequested ? <>
         <button className="primary-button full-button" type="submit" disabled={otpSubmitting}>{otpSubmitting ? t.verifyingOtp : t.verifyOtp}</button>
-        <div className="auth-otp-actions"><button className="text-button" type="button" onClick={changePhoneNumber} disabled={otpSubmitting}>{t.changeMobileNumber}</button><button className="text-button" type="button" onClick={() => { void requestPhoneOtp(otpPhone) }} disabled={otpSubmitting}>{otpSubmitting ? t.resendingOtp : t.resendOtp}</button></div>
+        <div className="auth-otp-actions"><button className="text-button" type="button" onClick={changePhoneNumber} disabled={otpSubmitting}>{t.changeMobileNumber}</button><button className="text-button auth-resend-link" type="button" onClick={() => { void requestPhoneOtp(otpPhone) }} disabled={otpSubmitting || otpResendSeconds > 0}>{otpSubmitting ? t.resendingOtp : otpResendSeconds > 0 ? t.resendOtpCountdown.replace('{seconds}', String(otpResendSeconds)) : t.resendOtp}</button></div>
       </> : <button className="primary-button full-button" type="submit" disabled={otpSubmitting}>{otpSubmitting ? t.sendingOtp : t.sendOtp}</button>}
-    </form> : <form className="form-section auth-form" onSubmit={handleSubmit} noValidate>
+        </form> : <form className="form-section auth-form" onSubmit={handleSubmit} noValidate>
       {isRegistering && <label htmlFor="full-name">{t.fullName}<input id="full-name" name="fullName" type="text" value={fullName} onChange={(event) => setFullName(event.target.value)} autoComplete="name" required /></label>}
       <label htmlFor="auth-email">{t.email}<input id="auth-email" name="email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required /></label>
       <label htmlFor="auth-password">{t.password}<input id="auth-password" name="password" type={showPassword ? 'text' : 'password'} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={isRegistering ? 'new-password' : 'current-password'} minLength={isRegistering ? 6 : undefined} required /></label>
@@ -4863,12 +5270,15 @@ function AuthPage({ initialMode, t, session, notice, navigate, signOut, onAuthen
       {confirmationEmail && <button className="secondary-button full-button" type="button" onClick={resendConfirmation} disabled={submitting || resending}>{resending ? t.sendingConfirmation : t.resendConfirmation}</button>}
       <button className="primary-button full-button" type="submit" disabled={submitting}>{submitting ? t.pleaseWait : (isRegistering ? t.register : t.loginAction)}</button>
     </form>}
-    <p className="auth-switch">{isRegistering ? t.haveAccount : t.noAccount} <button className="text-button" type="button" onClick={toggleMode} disabled={otpSubmitting || submitting}>{isRegistering ? t.login : t.createAccount}</button></p>
-  </div></section>
+        {!isRegistering && <button className="text-button auth-method-link" type="button" onClick={() => setLoginMethod(authMethod === 'phone' ? 'email' : 'phone')} disabled={otpSubmitting || submitting}>{authMethod === 'phone' ? t.useEmailPassword : t.useMobileOtp}</button>}
+        <p className="auth-switch">{isRegistering ? t.haveAccount : t.noAccount} <button className="text-button" type="button" onClick={toggleMode} disabled={otpSubmitting || submitting}>{isRegistering ? t.login : t.createAccount}</button></p>
+      </div>
+    </section>
+  )
 }
 
 function EmptyState({ t, navigate }) {
-  return <div className="empty-state"><h2>{t.empty}</h2><p>{t.priceNote}</p><button className="primary-button" type="button" onClick={() => navigate('shop')}>{t.browse}</button></div>
+  return <div className="empty-state"><h2>{t.empty}</h2>{import.meta.env.DEV && <p>{t.priceNote}</p>}<button className="primary-button" type="button" onClick={() => navigate('shop')}>{t.browse}</button></div>
 }
 
 function Footer({ t, navigate }) {

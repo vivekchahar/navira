@@ -1,15 +1,25 @@
+import { normalizeDeliveryInstruction } from './deliveryWindows.js'
+
 function createCheckoutAttemptError(code) {
   const error = new Error(code)
   error.code = code
   return error
 }
 
-export function createCheckoutSignature({ buyerId, items, deliveryAddressId, deliveryWindow, paymentMethod }) {
+export function createCheckoutSignature({
+  buyerId,
+  items,
+  deliveryAddressId,
+  deliveryWindow,
+  deliveryInstruction = '',
+  paymentMethod,
+}) {
   return JSON.stringify({
     buyerId: buyerId || '',
     items: Object.entries(items || {}).sort(([leftId], [rightId]) => leftId.localeCompare(rightId)),
     deliveryAddressId,
     deliveryWindow,
+    deliveryInstruction: deliveryWindow === 'custom' ? normalizeDeliveryInstruction(deliveryInstruction) : '',
     paymentMethod,
   })
 }
