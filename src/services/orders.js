@@ -1,20 +1,33 @@
 import { supabase } from '../lib/supabaseClient'
 import { validateCreatedOrderMatchesCheckout } from './orderCreationValidation.js'
 import { findMostRecentOrderWithItems } from './repeatOrder.js'
+import { encodeDeliveryWindowForRpc, normalizeDeliveryInstruction } from './deliveryWindows.js'
 
 const orderSelect = '*'
 const orderItemsSelect = '*'
 
-export async function createOrder({ items, deliveryAddressId, deliveryWindow, paymentMethod, idempotencyKey }) {
+export async function createOrder({ items, deliveryAddressId, deliveryWindow, deliveryInstruction = '', paymentMethod, idempotencyKey }) {
+  const rpcDeliveryWindow = encodeDeliveryWindowForRpc(deliveryWindow, deliveryInstruction)
+  if (!rpcDeliveryWindow) {
+    const invalidWindowError = new Error('invalid_delivery_window')
+    invalidWindowError.code = 'invalid_delivery_window'
+    throw invalidWindowError
+  }
+
   const { data, error } = await supabase.rpc('create_order', {
     p_items: items,
     p_delivery_address_id: deliveryAddressId,
-    p_delivery_window: deliveryWindow,
+    p_delivery_window: rpcDeliveryWindow,
     p_payment_method: paymentMethod,
     p_idempotency_key: idempotencyKey,
   })
 
   if (error) {
+    if (/invalid delivery window|custom delivery instruction/i.test(error.message || '')) {
+      const invalidWindowError = new Error('invalid_delivery_window')
+      invalidWindowError.code = 'invalid_delivery_window'
+      throw invalidWindowError
+    }
     throw error
   }
 
@@ -54,6 +67,7 @@ export async function createOrder({ items, deliveryAddressId, deliveryWindow, pa
     items,
     deliveryAddressId,
     deliveryWindow,
+    deliveryInstruction: deliveryWindow === 'custom' ? normalizeDeliveryInstruction(deliveryInstruction) : '',
     paymentMethod,
     idempotencyKey,
   }, persistedItems)

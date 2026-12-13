@@ -29,9 +29,9 @@
 .information-notice {
   margin: 0 0 30px;
   padding: 14px 16px;
-  border-left: 3px solid var(--rust);
-  background: #eee8dc;
-  color: #4a514b;
+  border-left: 3px solid var(--amber);
+  background: var(--line);
+  color: var(--ink);
   line-height: 1.6;
 }
 
@@ -97,8 +97,8 @@
   flex: 0 0 auto;
   place-items: center;
   border-radius: 50%;
-  background: var(--green-light);
-  color: var(--green);
+  background: var(--green-100);
+  color: var(--green-700);
 }
 
 .contact-option-icon svg,
@@ -116,7 +116,7 @@
 }
 
 .contact-phone:hover {
-  color: var(--green);
+  color: var(--green-700);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -129,15 +129,15 @@
   justify-content: center;
   gap: 8px;
   padding: 9px 12px;
-  border: 1px solid var(--green);
+  border: 1px solid var(--green-700);
   border-radius: 4px;
-  color: var(--green);
+  color: var(--green-700);
   font-weight: 700;
   text-decoration: none;
 }
 
 .contact-whatsapp:hover {
-  background: var(--green-light);
+  background: var(--green-100);
 }
 
 .information-form-actions {
@@ -240,12 +240,12 @@
 
 .information-form-message {
   margin: 16px 0;
-  color: var(--green);
+  color: var(--green-700);
   line-height: 1.55;
 }
 
 .information-form-message.error {
-  color: #884b38;
+  color: var(--danger);
 }
 
 .supplier-form {
@@ -292,7 +292,7 @@
   height: 18px;
   flex: 0 0 auto;
   margin: 0;
-  accent-color: var(--green);
+  accent-color: var(--green-700);
 }
 
 .policy-document {

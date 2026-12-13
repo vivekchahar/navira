@@ -610,8 +610,13 @@ test('real admin product form notices and variety editors use full-width grid ro
   assert.doesNotMatch(styles, /\.cart-list,\s*\.form-section[^{}]*\{\s*overflow:\s*hidden/)
 })
 
-test('demo mode is development-only, checkout-blocked, and does not send demo edits to Supabase', () => {
-  assert.match(appSource, /if \(!import\.meta\.env\.DEV\) return/)
+test('demo catalogue UI is removed and demo checkout is blocked without sending demo edits to Supabase', () => {
+  const shopStart = appSource.indexOf('function Shop(')
+  const shopEnd = appSource.indexOf('\nfunction Cart(', shopStart)
+  const shopScreen = shopStart >= 0 && shopEnd > shopStart ? appSource.slice(shopStart, shopEnd) : ''
+  assert.ok(shopScreen, 'Expected the Shop screen')
+  assert.doesNotMatch(shopScreen, /variety-demo-controls|varietyDemoPrompt|varietyDemoStart|varietyDemoPriceNote/)
+  assert.doesNotMatch(appSource.slice(appSource.indexOf('function RepeatOrderFeedback'), appSource.indexOf('\nfunction Summary(')), /varietyDemo/)
   assert.match(appSource, /if \(varietyDemoMode\) \{\s*setError\(t\.varietyDemoCheckoutBlocked\)/)
   assert.match(appSource, /disabled=\{varietyDemoMode/)
   const demoStart = appSource.indexOf('function AdminProductVarietiesEditor(')

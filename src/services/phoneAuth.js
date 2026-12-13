@@ -1,12 +1,14 @@
 export function normalizeIndianPhone(value) {
   const compact = String(value ?? '').replace(/[\s()-]/g, '')
-  let localNumber = compact
+  let localNumber = null
 
-  if (compact.startsWith('+91')) {
+  if (/^\+91\d{10}$/.test(compact)) {
     localNumber = compact.slice(3)
-  } else if (compact.startsWith('91') && compact.length === 12) {
+  } else if (/^91\d{10}$/.test(compact)) {
     localNumber = compact.slice(2)
+  } else if (/^\d{10}$/.test(compact)) {
+    localNumber = compact
   }
 
-  return /^[6-9]\d{9}$/.test(localNumber) ? `+91${localNumber}` : null
+  return localNumber && /^[6-9]\d{9}$/.test(localNumber) ? `+91${localNumber}` : null
 }

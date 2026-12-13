@@ -86,6 +86,7 @@ test('cart, address, delivery, or payment changes produce a new attempt key', ()
       items: changes.items || { 'product-1': 2 },
       deliveryAddressId: changes.deliveryAddressId || 'address-1',
       deliveryWindow: changes.deliveryWindow || 'morning',
+      deliveryInstruction: changes.deliveryInstruction || '',
       paymentMethod: changes.paymentMethod || 'cod',
     })
     return prepareCheckoutAttempt({
@@ -107,12 +108,34 @@ test('cart, address, delivery, or payment changes produce a new attempt key', ()
     { items: { 'product-1': 3 } },
     { deliveryAddressId: 'address-2' },
     { deliveryWindow: 'later' },
+    { deliveryWindow: 'custom', deliveryInstruction: '7:15 AM – shutter opens at 7 AM' },
     { paymentMethod: 'upi' },
   ]) {
     const changedAttempt = createAttempt(changes)
     assert.notEqual(changedAttempt.checkoutSignature, first.checkoutSignature)
     assert.notEqual(changedAttempt.idempotencyKey, first.idempotencyKey)
   }
+})
+
+test('changing custom delivery instructions creates a distinct checkout attempt signature', () => {
+  const firstSignature = createCheckoutSignature({
+    buyerId: 'buyer-1',
+    items: { 'product-1': 2 },
+    deliveryAddressId: 'address-1',
+    deliveryWindow: 'custom',
+    deliveryInstruction: '7:15 AM',
+    paymentMethod: 'cod',
+  })
+  const changedSignature = createCheckoutSignature({
+    buyerId: 'buyer-1',
+    items: { 'product-1': 2 },
+    deliveryAddressId: 'address-1',
+    deliveryWindow: 'custom',
+    deliveryInstruction: '8:00 AM',
+    paymentMethod: 'cod',
+  })
+
+  assert.notEqual(changedSignature, firstSignature)
 })
 
 test('checkout submission lock prevents concurrent duplicate requests', async () => {

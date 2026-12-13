@@ -1,10 +1,20 @@
+import { normalizeDeliveryInstruction } from './deliveryWindows.js'
+
 export function validateCreatedOrderMatchesCheckout(order, checkout, orderItems) {
+  const expectedDeliveryInstruction = checkout.deliveryWindow === 'custom'
+    ? normalizeDeliveryInstruction(checkout.deliveryInstruction)
+    : null
+  const actualDeliveryInstruction = typeof order?.delivery_instruction === 'string'
+    ? normalizeDeliveryInstruction(order.delivery_instruction)
+    : null
+
   if (
     !order
     || !order.id
     || order.idempotency_key !== checkout.idempotencyKey
     || order.delivery_address_id !== checkout.deliveryAddressId
     || order.delivery_window !== checkout.deliveryWindow
+    || actualDeliveryInstruction !== expectedDeliveryInstruction
     || order.payment_method !== checkout.paymentMethod
     || !Array.isArray(orderItems)
   ) {
